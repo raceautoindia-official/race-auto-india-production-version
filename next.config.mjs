@@ -1,5 +1,15 @@
 import withPlaiceholder from "@plaiceholder/next";
 
+// Derive the S3 host from the bucket URL env so images/next.config stay in sync.
+// Note: this is read at BUILD time - changing the env requires a rebuild.
+const s3Hostname = (() => {
+  try {
+    return new URL(process.env.NEXT_PUBLIC_S3_BUCKET_URL).hostname;
+  } catch {
+    return null;
+  }
+})();
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
@@ -39,10 +49,20 @@ images: {
   formats: ["image/avif", "image/webp"],
 
   remotePatterns: [
-    // ✅ Your S3 bucket
+    // ✅ Whatever bucket NEXT_PUBLIC_S3_BUCKET_URL points at (survives account/bucket migrations)
+    ...(s3Hostname
+      ? [{ protocol: "https", hostname: s3Hostname, pathname: "/**" }]
+      : []),
+
+    // ✅ Any S3 bucket in our regions, so a bucket rename never 400s the optimizer again
     {
       protocol: "https",
-      hostname: "raceautonextjs-bucket.s3.ap-south-1.amazonaws.com",
+      hostname: "*.s3.ap-south-1.amazonaws.com",
+      pathname: "/**",
+    },
+    {
+      protocol: "https",
+      hostname: "*.s3.amazonaws.com",
       pathname: "/**",
     },
 
