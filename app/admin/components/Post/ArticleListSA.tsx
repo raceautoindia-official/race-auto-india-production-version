@@ -24,6 +24,7 @@ export type adminPostList = {
   is_featured: number;
   is_breaking: number;
   is_recommended: number;
+  is_review?: number;
   color: string;
   main_category: string;
   sub_category: string;
@@ -48,9 +49,34 @@ const ArticleListV2 = ({ page }: { page: string }) => {
   const [scheduledAt, setScheduledAt] = useState("");
   const [smShow, setSmShow] = useState(false);
   const [deleteId, setDeleteId] = useState(0);
+  const [reviewFilter, setReviewFilter] = useState("");
 
-  const query = `username=${selectedUsers}&mainCategory=${category_main}&subCategory=${category_sub}&market=${marketValue}&create
-At=${scheduledAt}&page=${page || 1}`;
+  const query = `username=${selectedUsers}&mainCategory=${category_main}&subCategory=${category_sub}&market=${marketValue}&createAt=${scheduledAt}&isReview=${reviewFilter}&page=${page || 1}`;
+
+  const handleToggleReview = async (id: number, makeReview: boolean) => {
+    const toastId = toast.loading("Processing...");
+    try {
+      await axios.put(
+        `${process.env.NEXT_PUBLIC_BACKEND_URL}api/admin/review/flag`,
+        { ids: [id], is_review: makeReview ? 1 : 0 }
+      );
+      toast.update(toastId, {
+        render: makeReview ? "Marked as review" : "Review mark removed",
+        type: "success",
+        isLoading: false,
+        autoClose: 3000,
+      });
+      postApi();
+    } catch (err: any) {
+      toast.update(toastId, {
+        render: err?.response?.data?.error || "Failed to update review mark",
+        type: "error",
+        isLoading: false,
+        autoClose: 5000,
+      });
+      console.log(err);
+    }
+  };
 
   const handleRemoveAvailable = async (id: number, type: string) => {
     const toastId = toast.loading("Processing...");
@@ -113,7 +139,8 @@ At=${scheduledAt}&page=${page || 1}`;
       );
       setData(res.data.data);
       setTotalCount(res.data.totalPost);
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.response?.data?.error) toast.error(err.response.data.error);
       console.log(err);
     }
   };
@@ -242,6 +269,11 @@ At=${scheduledAt}&page=${page || 1}`;
       </Modal>
       <Link href="/admin/article/create">
         <button className="btn btn-primary my-3">Create</button>
+      </Link>{" "}
+      <Link href="/admin/article/reviews">
+        <button className="btn btn-outline-secondary my-3">
+          Find old reviews
+        </button>
       </Link>
       <div className="mb-4">
         <Form>
@@ -331,6 +363,20 @@ At=${scheduledAt}&page=${page || 1}`;
                   onChange={(e) => setScheduledAt(e.target.value)}
                   className="form-input"
                 />
+              </Form.Group>
+            </Col>
+            <Col md={2}>
+              <Form.Group controlId="filterReview">
+                <Form.Label className="form-label">Type</Form.Label>
+                <Form.Control
+                  as="select"
+                  value={reviewFilter}
+                  onChange={(e) => setReviewFilter(e.target.value)}
+                >
+                  <option value="">All articles</option>
+                  <option value="1">Reviews only</option>
+                  <option value="0">Not reviews</option>
+                </Form.Control>
               </Form.Group>
             </Col>
             <Col md={2}>
@@ -438,6 +484,21 @@ At=${scheduledAt}&page=${page || 1}`;
                         }}
                       >
                         Exclusive
+                      </span>
+                    )}
+                    {item.is_review == 1 && (
+                      <span
+                        className="mx-1"
+                        style={{
+                          backgroundColor: "#6f42c1",
+                          borderRadius: 25,
+                          fontSize: 11,
+                          padding: 5,
+                          fontWeight: 700,
+                          color: "white",
+                        }}
+                      >
+                        Review
                       </span>
                     )}
                   </div>
@@ -549,6 +610,19 @@ At=${scheduledAt}&page=${page || 1}`;
                           }
                         >
                           <MdClose size={20} color="red" /> Slider
+                        </Dropdown.Item>
+                      )}
+                      {item.is_review == 1 ? (
+                        <Dropdown.Item
+                          onClick={() => handleToggleReview(item.id, false)}
+                        >
+                          <FaCheck color="green" /> Review
+                        </Dropdown.Item>
+                      ) : (
+                        <Dropdown.Item
+                          onClick={() => handleToggleReview(item.id, true)}
+                        >
+                          <MdClose size={20} color="red" /> Review
                         </Dropdown.Item>
                       )}
                     </Dropdown.Menu>

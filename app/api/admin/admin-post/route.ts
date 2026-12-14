@@ -85,6 +85,7 @@ export async function GET(req: NextRequest) {
   const subCategoryId: any = searchParams.get("subCategory");
   const market: any = searchParams.get("market");
   const date: any = searchParams.get("createAt");
+  const reviewFilter = searchParams.get("isReview"); // "1" = reviews only, "0" = non-reviews
 
   const limit = 10;
   const offset = (page - 1) * limit;
@@ -160,6 +161,13 @@ export async function GET(req: NextRequest) {
     queryParams.push(filterMonthValue, filterYearValue);
     totalQueryParams.push(filterMonthValue, filterYearValue);
   }
+  if (reviewFilter === "1" || reviewFilter === "0") {
+    query += " AND posts.is_review = ?";
+    totalPostQuery += " AND posts.is_review = ?";
+    queryParams.push(Number(reviewFilter));
+    totalQueryParams.push(Number(reviewFilter));
+  }
+
   // if (month) {
   //   query += " AND MONTH(posts.created_at) = ?";
   //   totalPostQuery += " AND MONTH(posts.created_at) = ?";
@@ -188,17 +196,45 @@ export async function GET(req: NextRequest) {
       `SELECT parent_id, name, name_slug, id FROM categories WHERE parent_id = 0`
     );
 
+    // Review flags are read in a separate query so the list keeps working
+    // before migration 006 adds posts.is_review.
+    const reviewIds = new Set<number>();
+    if (filteredRows.length > 0) {
+      try {
+        const ids = filteredRows.map((row) => row.id);
+        const [flagRows] = await db.execute<RowDataPacket[]>(
+          `SELECT id FROM posts WHERE is_review = 1 AND id IN (${ids
+            .map(() => "?")
+            .join(",")})`,
+          ids
+        );
+        flagRows.forEach((row) => reviewIds.add(Number(row.id)));
+      } catch (flagErr: any) {
+        console.warn(
+          "Could not read is_review (run migration 006?):",
+          flagErr?.code || flagErr
+        );
+      }
+    }
+
     const results = filteredRows.map((item) => {
       const findParent = category.find((obj) => item.parent_id == obj.id);
+      const is_review = reviewIds.has(Number(item.id)) ? 1 : 0;
 
       if (findParent) {
         return {
           ...item,
+          is_review,
           main_category: findParent.name,
           main_category_slug: findParent.name_slug,
         };
       } else {
-        return { ...item, main_category: null, main_category_slug: null };
+        return {
+          ...item,
+          is_review,
+          main_category: null,
+          main_category_slug: null,
+        };
       }
     });
 
@@ -206,7 +242,16 @@ export async function GET(req: NextRequest) {
       data: results,
       totalPost: totalPostCount,
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.code === "ER_BAD_FIELD_ERROR" && reviewFilter) {
+      return NextResponse.json(
+        {
+          error:
+            "The Reviews filter needs db/migrations/006_post_review_flag.sql to be run first.",
+        },
+        { status: 409 }
+      );
+    }
     console.error("Error:", error);
     return NextResponse.json("Internal Server Error", { status: 500 });
   }

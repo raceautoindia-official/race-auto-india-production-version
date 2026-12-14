@@ -27,6 +27,7 @@ const ArticleEdit = () => {
   const [isFeatured, setIsFeatured] = useState("");
   const [isRecommended, setIsRecommended] = useState("");
   const [isSlider, setIsSlider] = useState("");
+  const [isReview, setIsReview] = useState(0);
   const [summary, setSummary] = useState("");
   const [keywords, setKeywords] = useState("");
   const [imageDefault, setImageDefault] = useState([]);
@@ -251,6 +252,10 @@ const ArticleEdit = () => {
       setIsFeatured(data.is_featured);
       setIsSlider(data.is_slider);
       setIsRecommended(data.is_recommended);
+      // null means the server couldn't read the flag; leave it untouched on save.
+      setIsReview(
+        data.is_review == null ? null : Number(data.is_review) === 1 ? 1 : 0
+      );
       setKeywords(data.keywords);
       setPreviewDefault(`${process.env.NEXT_PUBLIC_S3_BUCKET_URL}${data.imageDefault}`);
       setAdditionalPreview(data.additionalImages);
@@ -310,6 +315,9 @@ const ArticleEdit = () => {
       case "isRecommended":
         setIsRecommended(checked ? 1 : 0);
         break;
+      case "isReview":
+        setIsReview(checked ? 1 : 0);
+        break;
       default:
         break;
     }
@@ -355,6 +363,7 @@ const ArticleEdit = () => {
     formData.append("is_featured", isFeatured);
     formData.append("is_breaking", isBreaking);
     formData.append("is_recommended", isRecommended);
+    if (isReview !== null) formData.append("is_review", isReview.toString());
     formData.append("image_description", imageDescription);
 
     try {
@@ -608,6 +617,19 @@ const ArticleEdit = () => {
               name="isRecommended"
               label="Exclusive"
               checked={isRecommended === 1}
+              onChange={handleCheckboxChange}
+            />
+            <Form.Check
+              type="checkbox"
+              id="reviewCheckbox"
+              name="isReview"
+              label={
+                isReview === null
+                  ? "Review (unavailable until the database is updated)"
+                  : "Review (vehicle review; can be made into a video)"
+              }
+              checked={isReview === 1}
+              disabled={isReview === null}
               onChange={handleCheckboxChange}
             />
 

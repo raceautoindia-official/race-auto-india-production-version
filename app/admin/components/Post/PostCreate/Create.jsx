@@ -38,6 +38,7 @@ export default function AdminPost({ token }) {
   const [isFeatured, setIsFeatured] = useState(0);
   const [isRecommended, setIsRecommended] = useState(0);
   const [isBreaking, setIsBreaking] = useState(0);
+  const [isReview, setIsReview] = useState(0);
   const [isScheduled, setisScheduled] = useState(false);
   const [image_default, setImage_default] = useState([]);
   const [mainCategory_array, setMainCategory_array] = useState([]);
@@ -307,6 +308,7 @@ export default function AdminPost({ token }) {
     formData.append("is_featured", isFeatured.toString());
     formData.append("is_recommended", isRecommended.toString());
     formData.append("is_breaking", isBreaking.toString());
+    formData.append("is_review", isReview.toString());
     formData.append("user_id", decoded.id);
     formData.append("image_description", imageDescription);
     formData.append("market", marketValue);
@@ -677,6 +679,13 @@ export default function AdminPost({ token }) {
                 label="Breaking"
                 checked={isBreaking === 1}
                 onChange={() => toggleCheckbox(setIsBreaking)}
+              />
+              <Form.Check
+                type="checkbox"
+                id="reviewCheckbox"
+                label="Review (vehicle review; can be made into a video)"
+                checked={isReview === 1}
+                onChange={() => toggleCheckbox(setIsReview)}
               />
 
               <Form.Check

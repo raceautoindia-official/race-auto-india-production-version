@@ -30,6 +30,7 @@ import {
   MdOutlineDisplaySettings,
   MdOutlineEventAvailable,
   MdPriceChange,
+  MdRateReview,
   MdRecommend,
 } from "react-icons/md";
 import { BiCategory } from "react-icons/bi";
@@ -314,6 +315,17 @@ const AdminSidebar = async () => {
                   </span>
                 </Link>
               </li>
+              <li>
+                <Link
+                  href="/admin/ai-powered/review-videos"
+                  className="nav-link px-0"
+                >
+                  <MdRateReview className="text-primary" />{" "}
+                  <span className="d-none d-sm-inline text-primary">
+                    Review Videos
+                  </span>
+                </Link>
+              </li>
             </ul>
           </li>
           {/* <li>
@@ -440,6 +452,14 @@ const AdminSidebar = async () => {
                   <RiCalendarScheduleFill className="text-primary" />{" "}
                   <span className="d-none d-sm-inline text-primary">
                     Schedule
+                  </span>
+                </Link>
+              </li>
+              <li>
+                <Link href="/admin/article/reviews" className="nav-link px-0">
+                  <MdRateReview className="text-primary" />{" "}
+                  <span className="d-none d-sm-inline text-primary">
+                    Find Reviews
                   </span>
                 </Link>
               </li>

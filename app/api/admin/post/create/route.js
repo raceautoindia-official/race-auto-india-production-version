@@ -30,6 +30,7 @@ export async function POST(req) {
     const market = formData.get("market");
     const draftValue = formData.get("draft");
     const scheduled = formData.get("schedule_time");
+    const is_review = formData.get("is_review") === "1" ? 1 : 0;
 
     const scheduleTime =
       scheduled === null || scheduled === "" || scheduled === undefined
@@ -146,6 +147,21 @@ export async function POST(req) {
     );
 
     const postId = postResult.insertId;
+
+    // Review flag is set separately so article creation still works if the
+    // is_review column has not been added yet (db/migrations/006).
+    if (is_review === 1) {
+      try {
+        await db.execute(`UPDATE posts SET is_review = 1 WHERE id = ?`, [
+          postId,
+        ]);
+      } catch (flagErr) {
+        console.warn(
+          "Could not set is_review (run migration 006?):",
+          flagErr?.code || flagErr
+        );
+      }
+    }
 
     for (const item of tags_split) {
       const tag_slug = item

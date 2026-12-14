@@ -21,8 +21,25 @@ export async function GET(req) {
       FROM posts
       INNER JOIN users ON posts.user_id = users.id
       INNER JOIN categories ON posts.category_id = categories.id
-      WHERE posts.id = ${id}`
+      WHERE posts.id = ?`,
+      [id]
     );
+
+    // Read separately so this page still loads before migration 006 adds the column.
+    // null = unknown, so the edit form won't overwrite the flag.
+    let isReview = null;
+    try {
+      const [reviewRows] = await db.execute(
+        `SELECT is_review FROM posts WHERE id = ?`,
+        [id]
+      );
+      isReview = Number(reviewRows[0]?.is_review) === 1 ? 1 : 0;
+    } catch (flagErr) {
+      console.warn(
+        "Could not read is_review (run migration 006?):",
+        flagErr?.code || flagErr
+      );
+    }
 
     const [category] = await db.execute(
       `SELECT parent_id, name, name_slug, id FROM categories WHERE parent_id = 0`
@@ -47,6 +64,7 @@ export async function GET(req) {
           tag: tags,
           imageDefault: joinedRow[0].image_mid,
           additionalImages: additionalImages,
+          is_review: isReview,
         };
       } else {
         return {
@@ -56,6 +74,7 @@ export async function GET(req) {
           tag: tags,
           imageDefault: joinedRow[0].image_mid,
           additionalImages: additionalImages,
+          is_review: isReview,
         };
       }
     });
@@ -307,6 +326,24 @@ export async function PUT(req) {
     }
 
     await db.execute(queryStr, queryParams);
+
+    // Only touch the review flag when the form sent it, and keep the main
+    // update working if migration 006 has not been run yet.
+    const isReviewValue = formData.get("is_review");
+    if (isReviewValue !== null) {
+      try {
+        await db.execute(`UPDATE posts SET is_review = ? WHERE id = ?`, [
+          isReviewValue === "1" ? 1 : 0,
+          id,
+        ]);
+      } catch (flagErr) {
+        console.warn(
+          "Could not update is_review (run migration 006?):",
+          flagErr?.code || flagErr
+        );
+      }
+    }
+
     await db.execute("DELETE FROM tags WHERE post_id = ?", [id]);
     for (const item of tags_split) {
       const tag_slug = item
