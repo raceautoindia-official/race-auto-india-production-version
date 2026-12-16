@@ -328,6 +328,15 @@ const AdminSidebar = async () => {
               </li>
             </ul>
           </li>
+          <li>
+            <Link
+              href="/admin/ai-powered/review-videos"
+              className="nav-link px-0 align-middle"
+            >
+              <MdRateReview />{" "}
+              <span className="ms-1 d-none d-sm-inline">Review Videos</span>
+            </Link>
+          </li>
           {/* <li>
             <Link href="/admin/reports" className="nav-link px-0 align-middle">
               <TbReportAnalytics />{" "}
