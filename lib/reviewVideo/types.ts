@@ -173,7 +173,7 @@ export const MEDIA_LIMITS = {
 };
 
 export const MEDIA_EXTENSIONS: Record<MediaType, string[]> = {
-  photo: ["jpg", "jpeg", "png", "webp"],
+  photo: ["jpg", "jpeg", "png", "webp", "avif"],
   video: ["mp4", "mov", "m4v", "webm"],
 };
 

@@ -29,7 +29,8 @@ const API = `${process.env.NEXT_PUBLIC_BACKEND_URL}api/admin/review-videos`;
 /** Files go up in pieces under 1 MB, so the web server's upload limit never blocks a video. */
 const CHUNK_BYTES = 768 * 1024;
 
-const ACCEPT = ".jpg,.jpeg,.png,.webp,.mp4,.mov,.m4v,.webm,image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/webm";
+const ACCEPT =
+  ".jpg,.jpeg,.png,.webp,.avif,.mp4,.mov,.m4v,.webm,image/jpeg,image/png,image/webp,image/avif,video/mp4,video/quicktime,video/webm";
 
 const KIND_HELP: Record<MediaKind, string> = {
   exterior: "Outside shots of the vehicle: front, side, rear, details.",

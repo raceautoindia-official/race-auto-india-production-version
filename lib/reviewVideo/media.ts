@@ -80,7 +80,7 @@ export async function receiveChunk(opts: {
 }): Promise<{ uploadId: string; received: number }> {
   const type = mediaTypeOf(opts.fileName);
   if (!type) {
-    throw new UploadError("Only photos (JPG, PNG, WEBP) and videos (MP4, MOV, M4V, WEBM) can be added.");
+    throw new UploadError("Only photos (JPG, PNG, WEBP, AVIF) and videos (MP4, MOV, M4V, WEBM) can be added.");
   }
   if (!Number.isFinite(opts.totalSize) || opts.totalSize <= 0) throw new UploadError("The file is empty.");
   if (opts.totalSize > maxBytes(type)) {
