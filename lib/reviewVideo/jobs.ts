@@ -7,8 +7,8 @@ import { friendlyError, usageFromError, type UsageTotals } from "./claude";
 import {
   DEFAULT_VOICE,
   isLengthPreset,
-  normalizeMedia,
   parseKeywords,
+  parseMediaPlan,
   type MediaItem,
   type ResearchResult,
 } from "./types";
@@ -92,7 +92,12 @@ async function loadRow(videoId: number) {
 
 /** The editor's uploads saved with a video (none before migration 010). */
 export function mediaOf(row: { media_json?: unknown }): MediaItem[] {
-  return normalizeMedia(parseJson<unknown[]>(row.media_json));
+  return parseMediaPlan(parseJson<unknown>(row.media_json)).items;
+}
+
+/** Seconds the editor set for the comparison card (Competitor total with no files), or null. */
+export function comparisonSecondsOf(row: { media_json?: unknown }): number | null {
+  return parseMediaPlan(parseJson<unknown>(row.media_json)).comparisonSeconds;
 }
 
 async function recordUsage(videoId: number, usage: UsageTotals) {
@@ -151,7 +156,7 @@ async function scriptStep(videoId: number, ctx: { step: Step }) {
     preset,
     approvedFacts,
     row.script_instructions ? String(row.script_instructions) : null,
-    { media: mediaOf(row), keywords: parseKeywords(row.keywords) }
+    { media: mediaOf(row), keywords: parseKeywords(row.keywords), comparisonSeconds: comparisonSecondsOf(row) }
   );
   await recordUsage(videoId, usage);
 

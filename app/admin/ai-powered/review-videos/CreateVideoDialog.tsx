@@ -7,16 +7,19 @@ import { useRouter } from "next/navigation";
 import { Badge, Button, Form, Modal, ProgressBar } from "react-bootstrap";
 import { toast } from "react-toastify";
 import {
+  CARD_SECONDS,
   LENGTH_PRESETS,
   MEDIA_KINDS,
   MEDIA_KIND_LABELS,
   MEDIA_LIMITS,
   TYPICAL_MINUTES,
   WORDS_PER_MINUTE,
+  clampCardSeconds,
   clampSeconds,
   mediaTypeOf,
   mediaWordLimit,
   parseKeywords,
+  splitSeconds,
   type LengthPreset,
   type MediaKind,
   type MediaType,
@@ -64,11 +67,56 @@ const SECOND_CHOICES = Array.from(
   (_, i) => MEDIA_LIMITS.minSeconds + i
 );
 
+/** A section's total seconds; null = Auto (each file keeps its own seconds). */
+type Totals = Record<MediaKind, number | null>;
+const NO_TOTALS: Totals = { exterior: null, interior: null, competitor: null };
+
+const TOTAL_STEPS = [2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 45, 50, 60, 75, 90, 120, 150, 180];
+/** Most seconds offered for a section that has no files yet. */
+const EMPTY_SECTION_MAX = 180;
+
+/** Totals a section can have: each file 2-30 seconds; with no files, the comparison card's range for Competitor. */
+function totalChoices(kind: MediaKind, count: number, current: number | null): number[] {
+  const { minSeconds, maxSeconds } = MEDIA_LIMITS;
+  const [min, max] = count
+    ? [count * minSeconds, count * maxSeconds]
+    : kind === "competitor"
+      ? [CARD_SECONDS.min, CARD_SECONDS.max]
+      : [minSeconds, EMPTY_SECTION_MAX];
+  const choices = new Set(TOTAL_STEPS.filter((n) => n >= min && n <= max));
+  if (count) {
+    choices.add(min);
+    choices.add(max);
+  }
+  if (current) choices.add(current);
+  return Array.from(choices).sort((a, b) => a - b);
+}
+
+/** One line under a section's heading explaining what its total does. */
+function totalHint(kind: MediaKind, count: number, total: number | null, sum: number): string {
+  if (count > 0) {
+    // Auto: each file keeps its own seconds.
+    if (total === null) return "";
+    if (sum !== total) {
+      return `Each file can be ${MEDIA_LIMITS.minSeconds}-${MEDIA_LIMITS.maxSeconds} seconds, so ${count} file${count === 1 ? "" : "s"} make ${sum} seconds.`;
+    }
+    return count > 1 ? `${total} seconds shared between the ${count} files. You can change each one below.` : "";
+  }
+  if (!total) return "";
+  if (kind === "competitor") {
+    return `No rival files, so the comparison card stays on screen ${total} seconds (voiceover up to ${mediaWordLimit(total)} words).`;
+  }
+  return `${total} seconds, shared between the photos and videos you add here.`;
+}
+
 export default function CreateVideoDialog({ target, onClose }: { target: CreateTarget | null; onClose: () => void }) {
   const router = useRouter();
   const [preset, setPreset] = useState<LengthPreset>("standard");
   const [items, setItems] = useState<Draft[]>([]);
   const [keywords, setKeywords] = useState("");
+  const [totals, setTotals] = useState<Totals>(NO_TOTALS);
+  const totalsRef = useRef<Totals>(NO_TOTALS);
+  totalsRef.current = totals;
   const [starting, setStarting] = useState(false);
   const [prefilling, setPrefilling] = useState(false);
   const aborts = useRef(new Map<string, AbortController>());
@@ -84,6 +132,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
     setPreset("standard");
     setItems([]);
     setKeywords("");
+    totalsRef.current = NO_TOTALS;
+    setTotals(NO_TOTALS);
     setStarting(false);
     setPrefilling(false);
     if (!target.video_id) return;
@@ -116,6 +166,12 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
         // Kept in front of anything added meanwhile (adding is off while this loads, but to be safe).
         itemsRef.current = [...earlier, ...itemsRef.current];
         setItems((list) => [...earlier, ...list]);
+        // The comparison card's seconds, when the last version had no rival files.
+        const cardSeconds = clampCardSeconds(v?.comparison_seconds);
+        if (cardSeconds && !earlier.some((d) => d.kind === "competitor")) {
+          totalsRef.current = { ...totalsRef.current, competitor: cardSeconds };
+          setTotals(totalsRef.current);
+        }
       })
       .catch(() => {
         // Start with an empty form.
@@ -129,6 +185,43 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
 
   const update = (localId: string, change: Partial<Draft>) =>
     setItems((list) => list.map((item) => (item.localId === localId ? { ...item, ...change } : item)));
+
+  /** Shares a section's total evenly over its files that are uploading or uploaded (Auto: no change). */
+  const shareTotal = (list: Draft[], kind: MediaKind): Draft[] => {
+    const total = totalsRef.current[kind];
+    if (total === null) return list;
+    const live = list.filter((d) => d.kind === kind && d.status !== "failed");
+    const parts = splitSeconds(total, live.length);
+    const share = new Map(live.map((d, i) => [d.localId, parts[i]]));
+    return list.map((d) => (share.has(d.localId) ? { ...d, seconds: share.get(d.localId)! } : d));
+  };
+
+  const setTotal = (kind: MediaKind, total: number | null) => {
+    totalsRef.current = { ...totalsRef.current, [kind]: total };
+    setTotals(totalsRef.current);
+    setItems((list) => shareTotal(list, kind));
+  };
+
+  /** One file's seconds changed by hand: the section's total becomes the new sum. */
+  const changeSeconds = (item: Draft, seconds: number) => {
+    const list = itemsRef.current.map((d) => (d.localId === item.localId ? { ...d, seconds } : d));
+    if (totalsRef.current[item.kind] !== null) {
+      const sum = list
+        .filter((d) => d.kind === item.kind && d.status !== "failed")
+        .reduce((total, d) => total + d.seconds, 0);
+      totalsRef.current = { ...totalsRef.current, [item.kind]: sum };
+      setTotals(totalsRef.current);
+    }
+    update(item.localId, { seconds });
+  };
+
+  /** An upload failed: it no longer takes a share of the section's seconds. */
+  const fail = (localId: string, error: string) =>
+    setItems((list) => {
+      const item = list.find((d) => d.localId === localId);
+      const next = list.map((d) => (d.localId === localId ? { ...d, status: "failed" as const, error } : d));
+      return item ? shareTotal(next, item.kind) : next;
+    });
 
   /** Removes uploads made in this form (best effort); the files of an earlier version stay. */
   const discard = (list: Draft[]) => {
@@ -177,10 +270,17 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           axios.delete(`${API}/media`, { params: { key: item.key, thumb: item.thumb_key } }).catch(() => {});
           return;
         }
+        // A short clip defaults to its own length; with a section total, the file keeps its share.
+        const kind = itemsRef.current.find((d) => d.localId === localId)?.kind;
         const seconds =
-          item.type === "video" && item.duration
-            ? clampSeconds(Math.min(MEDIA_LIMITS.videoSeconds, Math.floor(item.duration)), MEDIA_LIMITS.videoSeconds)
-            : MEDIA_LIMITS.photoSeconds;
+          kind && totalsRef.current[kind] !== null
+            ? {}
+            : {
+                seconds:
+                  item.type === "video" && item.duration
+                    ? clampSeconds(Math.min(MEDIA_LIMITS.videoSeconds, Math.floor(item.duration)), MEDIA_LIMITS.videoSeconds)
+                    : MEDIA_LIMITS.photoSeconds,
+              };
         update(localId, {
           status: "ready",
           progress: 1,
@@ -190,12 +290,12 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           width: item.width,
           height: item.height,
           duration: item.duration,
-          seconds,
+          ...seconds,
         });
       }
     } catch (err: any) {
       if (controller.signal.aborted) return;
-      update(localId, { status: "failed", error: err?.response?.data?.error || "The upload failed." });
+      fail(localId, err?.response?.data?.error || "The upload failed.");
     } finally {
       aborts.current.delete(localId);
       finishing.current.delete(localId);
@@ -239,12 +339,12 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
     }
     // Known to the upload queue at once, before the next render.
     itemsRef.current = [...itemsRef.current, ...added];
-    setItems((list) => [...list, ...added]);
+    setItems((list) => shareTotal([...list, ...added], kind));
   };
 
   const remove = (item: Draft) => {
     discard([item]);
-    setItems((list) => list.filter((d) => d.localId !== item.localId));
+    setItems((list) => shareTotal(list.filter((d) => d.localId !== item.localId), item.kind));
   };
 
   const move = (item: Draft, step: -1 | 1) =>
@@ -259,6 +359,9 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
   const ready = MEDIA_KINDS.flatMap((kind) => items.filter((d) => d.kind === kind && d.status === "ready"));
   const uploading = items.some((d) => d.status === "uploading");
   const mediaSeconds = ready.reduce((sum, d) => sum + d.seconds, 0);
+  // With no rival files, the Competitor total is how long the comparison card stays on screen.
+  const cardSeconds = ready.some((d) => d.kind === "competitor") ? null : clampCardSeconds(totals.competitor);
+  const plannedSeconds = mediaSeconds + (cardSeconds || 0);
   const presetSeconds = Math.round((LENGTH_PRESETS[preset].maxWords / WORDS_PER_MINUTE) * 60);
   const keywordList = parseKeywords(keywords);
 
@@ -281,6 +384,7 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           duration: d.duration,
         })),
         keywords: keywordList,
+        comparison_seconds: cardSeconds,
       });
       router.push(`/admin/ai-powered/review-videos/${res.data.id}`);
     } catch (err: any) {
@@ -325,34 +429,64 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
         <div className="fw-semibold">Your own photos and videos (optional)</div>
         <p className="text-muted small mb-2">
           Each one becomes a scene that lasts exactly the seconds you set; the voiceover is written to fit
-          (about 2 words a second). Anything you leave empty is made from the article&apos;s photos, as before.
+          (about 2 words a second). Set a section&apos;s Total and it is shared evenly between its files. Anything
+          you leave empty is made from the article&apos;s photos, as before.
           {prefilling && " Loading the previous version's media..."}
         </p>
 
         {MEDIA_KINDS.map((kind) => {
           const group = items.filter((d) => d.kind === kind);
+          const live = group.filter((d) => d.status !== "failed");
+          const sum = live.reduce((total, d) => total + d.seconds, 0);
+          // With files, the box shows what they add up to; without, the total chosen (or Auto).
+          const shown = live.length ? sum : totals[kind];
+          const hint = totalHint(kind, live.length, totals[kind], sum);
           return (
             <div key={kind} className="border rounded p-2 mb-2">
-              <div className="d-flex align-items-center justify-content-between">
-                <div>
+              <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                <div style={{ flex: "1 1 260px" }}>
                   <span className="fw-semibold">{MEDIA_KIND_LABELS[kind]}</span>
                   <div className="small text-muted">{KIND_HELP[kind]}</div>
                 </div>
-                <Form.Label className={`btn btn-outline-primary btn-sm mb-0 ms-2 text-nowrap${starting || prefilling ? " disabled" : ""}`}>
-                  + Add photos / videos
-                  <input
-                    type="file"
-                    accept={ACCEPT}
-                    multiple
-                    hidden
-                    disabled={starting || prefilling}
-                    onChange={(e) => {
-                      addFiles(kind, e.target.files);
-                      e.target.value = "";
-                    }}
-                  />
-                </Form.Label>
+                <div className="d-flex align-items-center gap-2">
+                  <div className="d-flex align-items-center gap-1">
+                    <Form.Label htmlFor={`total-${kind}`} className="small mb-0 text-nowrap">
+                      Total
+                    </Form.Label>
+                    <Form.Select
+                      id={`total-${kind}`}
+                      size="sm"
+                      style={{ width: 86 }}
+                      value={shown ?? ""}
+                      disabled={starting || prefilling}
+                      onChange={(e) => setTotal(kind, e.target.value === "" ? null : Number(e.target.value))}
+                    >
+                      <option value="">Auto</option>
+                      {totalChoices(kind, live.length, shown).map((n) => (
+                        <option key={n} value={n}>
+                          {n}
+                        </option>
+                      ))}
+                    </Form.Select>
+                    <span className="small text-muted">sec</span>
+                  </div>
+                  <Form.Label className={`btn btn-outline-primary btn-sm mb-0 text-nowrap${starting || prefilling ? " disabled" : ""}`}>
+                    + Add photos / videos
+                    <input
+                      type="file"
+                      accept={ACCEPT}
+                      multiple
+                      hidden
+                      disabled={starting || prefilling}
+                      onChange={(e) => {
+                        addFiles(kind, e.target.files);
+                        e.target.value = "";
+                      }}
+                    />
+                  </Form.Label>
+                </div>
               </div>
+              {hint && <div className="small text-primary mt-1">{hint}</div>}
 
               {group.map((item, index) => (
                 <div key={item.localId} className="d-flex align-items-start gap-2 mt-2 pt-2 border-top">
@@ -389,7 +523,7 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
                           <Form.Select
                             size="sm"
                             value={item.seconds}
-                            onChange={(e) => update(item.localId, { seconds: clampSeconds(e.target.value, item.seconds) })}
+                            onChange={(e) => changeSeconds(item, clampSeconds(e.target.value, item.seconds))}
                             style={{ width: 76 }}
                             aria-label="Seconds"
                           >
@@ -427,11 +561,13 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           );
         })}
 
-        {ready.length > 0 && (
-          <div className={`small mb-2 ${mediaSeconds > presetSeconds ? "text-danger" : "text-muted"}`}>
-            Your photos and videos: {ready.length} item{ready.length === 1 ? "" : "s"}, {mediaSeconds} seconds.
-            {mediaSeconds > presetSeconds &&
-              ` That is longer than the chosen length (up to ${Math.round(presetSeconds / 60)} min), so the video will run longer. Choose a longer length or fewer seconds.`}
+        {(ready.length > 0 || cardSeconds) && (
+          <div className={`small mb-2 ${plannedSeconds > presetSeconds ? "text-danger" : "text-muted"}`}>
+            {ready.length > 0 &&
+              `Your photos and videos: ${ready.length} item${ready.length === 1 ? "" : "s"}, ${mediaSeconds} seconds. `}
+            {cardSeconds && `Comparison card: ${cardSeconds} seconds. `}
+            {plannedSeconds > presetSeconds &&
+              `That is longer than the chosen length (up to ${Math.round(presetSeconds / 60)} min), so the video will run longer. Choose a longer length or fewer seconds.`}
           </div>
         )}
 

@@ -118,7 +118,7 @@ export type ScriptScene = {
   sources: string[];
   /** An editor upload (a MediaItem id such as "M2") shown instead of a photo. Intro and photo scenes only. */
   media?: string;
-  /** How long a media scene lasts, in seconds: exactly this long. */
+  /** How long a media scene (or a comparison card given seconds) lasts: exactly this long. */
   seconds?: number;
   /** Comparison cards only. */
   table?: ComparisonTable;
@@ -200,6 +200,30 @@ export function mediaWordLimit(seconds: number): number {
   return Math.max(0, Math.floor((seconds - 1) * 2.3));
 }
 
+/**
+ * Splits a section's total seconds evenly over its photos and videos, each
+ * 2-30 seconds (so the parts can add up to less or more than asked).
+ * Earlier items get any spare second.
+ */
+export function splitSeconds(total: number, count: number): number[] {
+  if (count <= 0) return [];
+  const { minSeconds, maxSeconds } = MEDIA_LIMITS;
+  const sum = Math.min(count * maxSeconds, Math.max(count * minSeconds, Math.round(Number(total) || 0)));
+  const base = Math.floor(sum / count);
+  const extra = sum - base * count;
+  return Array.from({ length: count }, (_, i) => base + (i < extra ? 1 : 0));
+}
+
+/** How long a comparison card may be given (seconds). */
+export const CARD_SECONDS = { min: 6, max: 30 };
+
+/** Whole seconds for a comparison card, or null when not set. */
+export function clampCardSeconds(value: unknown): number | null {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(CARD_SECONDS.max, Math.max(CARD_SECONDS.min, n));
+}
+
 /** Coerces an untrusted media list (from the form or the database). Renumbers ids M1, M2... */
 export function normalizeMedia(input: unknown): MediaItem[] {
   const list = Array.isArray(input) ? input : [];
@@ -229,6 +253,27 @@ export function normalizeMedia(input: unknown): MediaItem[] {
     });
   }
   return out;
+}
+
+/**
+ * What a video's media_json holds: the editor's uploads and, when the
+ * Competitor section had a total but no files, how long the comparison card lasts.
+ */
+export type MediaPlan = { items: MediaItem[]; comparisonSeconds: number | null };
+
+/** Reads media_json: a plain upload list, or {items, comparison_seconds}. */
+export function parseMediaPlan(input: unknown): MediaPlan {
+  if (Array.isArray(input)) return { items: normalizeMedia(input), comparisonSeconds: null };
+  const obj: any = input && typeof input === "object" ? input : {};
+  return { items: normalizeMedia(obj.items), comparisonSeconds: clampCardSeconds(obj.comparison_seconds) };
+}
+
+/** What to store in media_json: a plain list unless the card has set seconds; null when empty. */
+export function mediaPlanJson(plan: MediaPlan): string | null {
+  if (plan.comparisonSeconds) {
+    return JSON.stringify({ items: plan.items, comparison_seconds: plan.comparisonSeconds });
+  }
+  return plan.items.length ? JSON.stringify(plan.items) : null;
 }
 
 /** Keywords from a list or a comma-separated string: trimmed, no repeats. */
@@ -332,7 +377,12 @@ export function normalizeScript(input: any, imageCount: number, media: MediaItem
     }
     if (type === "comparison") {
       const table = normalizeTable(scene?.table, str);
-      if (table) out.table = table;
+      if (table) {
+        out.table = table;
+        // A card the editor gave a set length (Competitor total with no files).
+        const seconds = clampCardSeconds(scene?.seconds);
+        if (seconds) out.seconds = seconds;
+      }
     }
     return out;
   });
@@ -360,7 +410,27 @@ function normalizeTable(input: any, str: (v: unknown, max: number) => string): C
   return { columns, rows };
 }
 
-/** Seconds a script's fixed-length media scenes add up to. */
+/**
+ * A scene's set length in seconds: one showing the editor's upload, or a
+ * comparison card (with its table) given seconds. Null when the scene's
+ * length follows its narration.
+ */
+export function fixedSceneSeconds(scene: ScriptScene): number | null {
+  if (!scene.seconds) return null;
+  if (scene.media) return scene.seconds;
+  // Same test as normalizeTable: 2+ columns and a row naming a model (the editor's form may hold a half-typed table).
+  const table = scene.table;
+  const named = (row: string[]) => {
+    const cell = (row[0] || "").trim();
+    return cell !== "" && cell !== "—";
+  };
+  if (scene.type === "comparison" && table && table.columns.length >= 2 && table.rows.some(named)) {
+    return scene.seconds;
+  }
+  return null;
+}
+
+/** Seconds a script's fixed-length scenes add up to. */
 export function mediaSceneSeconds(scenes: ScriptScene[]): number {
-  return scenes.reduce((sum, s) => sum + (s.media && s.seconds ? s.seconds : 0), 0);
+  return scenes.reduce((sum, s) => sum + (fixedSceneSeconds(s) || 0), 0);
 }

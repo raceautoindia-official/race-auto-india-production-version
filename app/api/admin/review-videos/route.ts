@@ -3,7 +3,13 @@ import db from "@/lib/db";
 import { requireAdminPermission } from "@/lib/adminAuth";
 import { ensureVideoWorker } from "@/lib/reviewVideo/autostart";
 import { startResearchJob } from "@/lib/reviewVideo/jobs";
-import { isLengthPreset, normalizeMedia, parseKeywords } from "@/lib/reviewVideo/types";
+import {
+  clampCardSeconds,
+  isLengthPreset,
+  mediaPlanJson,
+  normalizeMedia,
+  parseKeywords,
+} from "@/lib/reviewVideo/types";
 import { NextRequest, NextResponse } from "next/server";
 
 const PAGE_SIZE = 20;
@@ -119,20 +125,30 @@ export async function POST(req: NextRequest) {
 
     const media = normalizeMedia(body?.media);
     const keywords = parseKeywords(body?.keywords);
+    // The Competitor total sets the comparison card's length only when there are no competitor files.
+    const comparisonSeconds = media.some((item) => item.kind === "competitor")
+      ? null
+      : clampCardSeconds(body?.comparison_seconds);
     let result: any;
-    if (media.length || keywords.length) {
+    if (media.length || keywords.length || comparisonSeconds) {
       try {
         [result] = await db.execute(
           `INSERT INTO review_videos (post_id, status, length_preset, created_by, media_json, keywords)
            VALUES (?, 'researching', ?, ?, ?, ?)`,
-          [postId, preset, auth.user.id, media.length ? JSON.stringify(media) : null, keywords.join(", ") || null]
+          [
+            postId,
+            preset,
+            auth.user.id,
+            mediaPlanJson({ items: media, comparisonSeconds }),
+            keywords.join(", ") || null,
+          ]
         );
       } catch (err: any) {
         if (err?.code === "ER_BAD_FIELD_ERROR") {
           return NextResponse.json(
             {
               error:
-                "Your own photos, videos and keywords need a database update first: run db/migrations/010_review_video_media.sql.",
+                "Your own photos, videos, keywords and the comparison card seconds need a database update first: run db/migrations/010_review_video_media.sql.",
             },
             { status: 409 }
           );

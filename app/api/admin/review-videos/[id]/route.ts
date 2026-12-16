@@ -5,6 +5,7 @@ import { loadArticleForVideo } from "@/lib/reviewVideo/article";
 import { ensureVideoWorker, workerProblem } from "@/lib/reviewVideo/autostart";
 import { estimateCostUsd } from "@/lib/reviewVideo/claude";
 import {
+  comparisonSecondsOf,
   isJobRunning,
   markIfInterrupted,
   mediaOf,
@@ -100,6 +101,7 @@ export async function GET(req: NextRequest, { params }: Params) {
           thumb_url: publicUrl(item.thumb_key),
         })),
         keywords: parseKeywords(row.keywords),
+        comparison_seconds: comparisonSecondsOf(row),
         failed_step: row.failed_step,
         error_message: row.error_message,
         usage: {

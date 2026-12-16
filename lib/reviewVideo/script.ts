@@ -5,6 +5,7 @@ import {
   LENGTH_PRESETS,
   MEDIA_KIND_LABELS,
   SCENE_TYPES,
+  clampCardSeconds,
   mediaWordLimit,
   normalizeScript,
   type LengthPreset,
@@ -183,8 +184,11 @@ function articleLink(article: ArticleForVideo): string {
   return `${site}/post/${article.slug}`;
 }
 
-/** What the editor added on the Create video form. */
-export type ScriptExtras = { media: MediaItem[]; keywords: string[] };
+/**
+ * What the editor added on the Create video form. comparisonSeconds: how long
+ * the comparison card stays on screen (Competitor total with no files).
+ */
+export type ScriptExtras = { media: MediaItem[]; keywords: string[]; comparisonSeconds?: number | null };
 
 export async function runScript(
   article: ArticleForVideo,
@@ -216,6 +220,7 @@ export async function runScript(
 
   // The editor's own photos and clips (a still from each clip).
   const { media, keywords } = extras;
+  const cardSeconds = clampCardSeconds(extras.comparisonSeconds);
   const previews = await Promise.all(media.map(mediaForClaude));
   media.forEach((item, index) => {
     content.push({ type: "text", text: `${mediaLabel(item)}:` });
@@ -256,6 +261,12 @@ The editor added ${media.length} media item${media.length === 1 ? "" : "s"} (${m
         : `
 
 The editor added no media of their own: use media "" on every scene.`
+    }${
+      cardSeconds
+        ? `
+
+The comparison card stays on screen for exactly ${cardSeconds} seconds, so its narration must be at most ${mediaWordLimit(cardSeconds)} words.`
+        : ""
     }${
       keywords.length
         ? `
@@ -307,6 +318,12 @@ ${editorNotes}
     .join("");
   try {
     const script = normalizeScript(JSON.parse(text), article.images.length, media);
+    if (cardSeconds) {
+      // Only a card with a table is shown as a table, so only that one gets the set length.
+      for (const scene of script.scenes) {
+        if (scene.type === "comparison" && scene.table) scene.seconds = cardSeconds;
+      }
+    }
     return { script: placeMissingMedia(script, media), usage };
   } catch (err) {
     throw withUsage(

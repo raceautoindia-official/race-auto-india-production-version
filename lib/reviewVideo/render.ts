@@ -23,9 +23,10 @@ import { buildCaptions, toSrt, type Caption } from "./subtitles";
 import { PCM_BYTES_PER_SAMPLE, PCM_SAMPLE_RATE, pcmSeconds, speakPcm, transcribeWords, type TimedWord } from "./tts";
 import {
   DEFAULT_VOICE,
+  fixedSceneSeconds,
   isTtsVoice,
-  normalizeMedia,
   normalizeScript,
+  parseMediaPlan,
   type ArticleImage,
   type MediaItem,
   type ScriptScene,
@@ -279,9 +280,9 @@ const leadFor = (index: number) => (index === 0 ? 0.7 : 0.35);
 const MEDIA_TAIL = 0.3;
 const MAX_SPEED_UP = 1.25;
 
-/** The set length of a scene showing the editor's upload, or null for a normal scene. */
+/** The set length of a scene showing the editor's upload (or a card given seconds), or null for a normal scene. */
 function fixedSeconds(scene: ScriptScene): number | null {
-  return scene.media && scene.seconds ? scene.seconds : null;
+  return fixedSceneSeconds(scene);
 }
 
 /** Plays speech faster without raising the pitch (FFmpeg atempo). */
@@ -699,7 +700,7 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
 
   let media: MediaItem[] = [];
   try {
-    media = normalizeMedia(job.media_json ? JSON.parse(job.media_json) : []);
+    media = parseMediaPlan(job.media_json ? JSON.parse(job.media_json) : []).items;
   } catch {
     // Unreadable upload list: the scenes that used uploads get a plain background.
   }

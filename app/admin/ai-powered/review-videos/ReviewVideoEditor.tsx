@@ -9,6 +9,7 @@ import { Alert, Badge, Button, Card, Col, Form, Modal, Row, Spinner } from "reac
 import { toast } from "react-toastify";
 import { formatDate } from "@/components/Time";
 import {
+  CARD_SECONDS,
   DEFAULT_VOICE,
   LENGTH_PRESETS,
   MEDIA_KIND_LABELS,
@@ -20,8 +21,10 @@ import {
   TTS_VOICES,
   TYPICAL_MINUTES,
   WORDS_PER_MINUTE,
+  clampCardSeconds,
   clampSeconds,
   countWords,
+  fixedSceneSeconds,
   isLengthPreset,
   isTtsVoice,
   mediaWordLimit,
@@ -87,6 +90,10 @@ const CARD_TYPES: SceneType[] = ["specs", "price", "comparison", "pros_cons", "v
 const SECOND_CHOICES = Array.from(
   { length: MEDIA_LIMITS.maxSeconds - MEDIA_LIMITS.minSeconds + 1 },
   (_, i) => MEDIA_LIMITS.minSeconds + i
+);
+const CARD_SECOND_CHOICES = Array.from(
+  { length: CARD_SECONDS.max - CARD_SECONDS.min + 1 },
+  (_, i) => CARD_SECONDS.min + i
 );
 
 /** A comparison table as text: one line per row, cells split by "|". */
@@ -316,12 +323,13 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
   );
   const uploads = data?.video.media || [];
   const uploadById = useMemo(() => new Map(uploads.map((m) => [m.id, m])), [uploads]);
-  // Scenes with the editor's photos or clips last their set seconds; the rest follow the narration.
+  // Scenes with the editor's photos or clips (or a card given seconds) last their set
+  // seconds; the rest follow the narration.
   const totalSeconds = useMemo(
     () =>
       draft
         ? draft.scenes.reduce(
-            (sum, s) => sum + (s.media && s.seconds ? s.seconds : secondsFor(countWords(s.narration))),
+            (sum, s) => sum + (fixedSceneSeconds(s) ?? secondsFor(countWords(s.narration))),
             0
           )
         : 0,
@@ -769,7 +777,8 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             const showPoints = (CARD_TYPES.includes(scene.type) && !tableOk) || scene.points.some(Boolean);
             const upload = scene.media ? uploadById.get(scene.media) : undefined;
             const canShowUpload = MEDIA_SCENE_TYPES.includes(scene.type);
-            const wordLimit = upload && scene.seconds ? mediaWordLimit(scene.seconds) : null;
+            const fixed = fixedSceneSeconds(scene);
+            const wordLimit = fixed ? mediaWordLimit(fixed) : null;
             return (
               <Card key={index} className="mb-3">
                 <Card.Header className="d-flex flex-wrap align-items-center gap-2">
@@ -791,8 +800,8 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                     ))}
                   </Form.Select>
                   <span className={`small ${wordLimit !== null && words > wordLimit ? "text-danger" : "text-muted"}`}>
-                    {upload && scene.seconds
-                      ? `${words} of ${wordLimit} words · ${scene.seconds} sec (set)`
+                    {fixed
+                      ? `${words} of ${wordLimit} words · ${fixed} sec (set)`
                       : `${words} words · ~${secondsFor(words)} sec`}
                   </span>
                   <Button
@@ -965,6 +974,32 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                               The table needs at least two column names and one model line. Until then the
                               card shows the points below instead, and an incomplete table is dropped when you save.
                             </Form.Text>
+                          )}
+                          {tableOk && (
+                            <div className="d-flex align-items-center gap-2 mt-2">
+                              <Form.Label htmlFor={`card-seconds-${index}`} className="small mb-0">
+                                Seconds on screen
+                              </Form.Label>
+                              <Form.Select
+                                id={`card-seconds-${index}`}
+                                size="sm"
+                                style={{ width: 90 }}
+                                value={scene.seconds ?? ""}
+                                onChange={(e) =>
+                                  updateScene(index, {
+                                    seconds: e.target.value === "" ? undefined : clampCardSeconds(e.target.value) ?? undefined,
+                                  })
+                                }
+                              >
+                                <option value="">Auto</option>
+                                {CARD_SECOND_CHOICES.map((n) => (
+                                  <option key={n} value={n}>
+                                    {n}
+                                  </option>
+                                ))}
+                              </Form.Select>
+                              <span className="small text-muted">Auto: as long as the voiceover.</span>
+                            </div>
                           )}
                         </Form.Group>
                       )}
