@@ -11,16 +11,23 @@ import { formatDate } from "@/components/Time";
 import {
   DEFAULT_VOICE,
   LENGTH_PRESETS,
+  MEDIA_KIND_LABELS,
+  MEDIA_LIMITS,
+  MEDIA_SCENE_TYPES,
   SCENE_TYPES,
   SCENE_TYPE_LABELS,
   TTS_USD_PER_MINUTE,
   TTS_VOICES,
   TYPICAL_MINUTES,
   WORDS_PER_MINUTE,
+  clampSeconds,
   countWords,
   isLengthPreset,
   isTtsVoice,
+  mediaWordLimit,
   type ArticleImage,
+  type ComparisonTable,
+  type MediaItem,
   type ResearchResult,
   type ScriptScene,
   type SceneType,
@@ -38,6 +45,10 @@ type VideoData = {
     research: ResearchResult | null;
     script: VideoScript | null;
     script_instructions: string;
+    /** Whether migration 010 (the editor's own photos, videos and keywords) has been run. */
+    media_available?: boolean;
+    media?: (MediaItem & { url: string | null; thumb_url: string | null })[];
+    keywords?: string[];
     failed_step: string | null;
     error_message: string | null;
     cost_usd: number;
@@ -72,7 +83,50 @@ type VideoData = {
 const API = `${process.env.NEXT_PUBLIC_BACKEND_URL}api/admin/review-videos`;
 const RUNNING = ["researching", "scripting"];
 const RENDERING = ["render_queued", "rendering"];
-const CARD_TYPES: SceneType[] = ["specs", "price", "pros_cons", "verdict"];
+const CARD_TYPES: SceneType[] = ["specs", "price", "comparison", "pros_cons", "verdict"];
+const SECOND_CHOICES = Array.from(
+  { length: MEDIA_LIMITS.maxSeconds - MEDIA_LIMITS.minSeconds + 1 },
+  (_, i) => MEDIA_LIMITS.minSeconds + i
+);
+
+/** A comparison table as text: one line per row, cells split by "|". */
+function tableToText(table: ComparisonTable | undefined): string {
+  if (!table) return "";
+  return [table.columns, ...table.rows].map((cells) => cells.join(" | ")).join("\n");
+}
+
+/** What the video needs to draw the table (the same rule the server applies when saving). */
+function tableUsable(table: ComparisonTable | undefined): boolean {
+  return !!table && table.columns.length >= 2 && table.rows.some((row) => (row[0] || "").trim() !== "");
+}
+
+function textToTable(text: string): ComparisonTable {
+  const [first = "", ...rest] = text.split("\n");
+  const cells = (line: string) => line.split("|").map((cell) => cell.trim());
+  return { columns: cells(first), rows: rest.map(cells) };
+}
+
+/** The comparison table's text box. Keeps the typed text (spaces and all) while the script holds the cells. */
+function TableEditor({ table, onChange }: { table: ComparisonTable | undefined; onChange: (table: ComparisonTable) => void }) {
+  const [text, setText] = useState(() => tableToText(table));
+  useEffect(() => {
+    // Replaced from outside (Discard changes, a reload): show the new table.
+    if (JSON.stringify(textToTable(text)) !== JSON.stringify(table ?? textToTable(""))) setText(tableToText(table));
+  }, [table]);
+  return (
+    <Form.Control
+      as="textarea"
+      rows={5}
+      className="font-monospace small"
+      placeholder={"Model | Power | GVW | Price\nThis truck | 250 HP | 28 t | ₹40 lakh\nRival A | 240 HP | 28 t | —"}
+      value={text}
+      onChange={(e) => {
+        setText(e.target.value);
+        onChange(textToTable(e.target.value));
+      }}
+    />
+  );
+}
 const STEP_NAMES: Record<string, string> = { research: "research", script: "script", render: "render" };
 
 /** The script is editable once written, after a render, and after a failed render. */
@@ -258,6 +312,19 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
 
   const totalWords = useMemo(
     () => (draft ? draft.scenes.reduce((sum, s) => sum + countWords(s.narration), 0) : 0),
+    [draft]
+  );
+  const uploads = data?.video.media || [];
+  const uploadById = useMemo(() => new Map(uploads.map((m) => [m.id, m])), [uploads]);
+  // Scenes with the editor's photos or clips last their set seconds; the rest follow the narration.
+  const totalSeconds = useMemo(
+    () =>
+      draft
+        ? draft.scenes.reduce(
+            (sum, s) => sum + (s.media && s.seconds ? s.seconds : secondsFor(countWords(s.narration))),
+            0
+          )
+        : 0,
     [draft]
   );
 
@@ -657,7 +724,7 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                     <div>
                       <strong>{draft.scenes.length}</strong> scenes ·{" "}
                       <strong>{totalWords}</strong> words · about{" "}
-                      <strong>{formatDuration(secondsFor(totalWords))}</strong>
+                      <strong>{formatDuration(totalSeconds)}</strong>
                     </div>
                     <div className="small text-muted mb-2">
                       Target for {target.label}: {target.minWords}–{target.maxWords} words.
@@ -668,6 +735,27 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                       Sources: <Badge bg="secondary">article</Badge> means the fact came from your
                       article; <Badge bg="info">F1</Badge> etc. are web facts (hover for details).
                     </div>
+                    {(uploads.length > 0 || (video.keywords?.length ?? 0) > 0) && (
+                      <div className="small text-muted mt-2">
+                        {uploads.length > 0 && (
+                          <div>
+                            Your photos and videos: {uploads.length} (
+                            {uploads.map((m) => m.id).join(", ")}), shown in the scenes marked{" "}
+                            <Badge bg="warning" text="dark">M1</Badge> etc.
+                          </div>
+                        )}
+                        {(video.keywords?.length ?? 0) > 0 && (
+                          <div>
+                            Keywords:{" "}
+                            {video.keywords!.map((k) => (
+                              <Badge key={k} bg="light" text="dark" className="me-1 border">
+                                {k}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </Col>
               </Row>
@@ -676,7 +764,12 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
 
           {draft.scenes.map((scene, index) => {
             const words = countWords(scene.narration);
-            const showPoints = CARD_TYPES.includes(scene.type) || scene.points.some(Boolean);
+            // A comparison card shows its table; without a usable table it falls back to the points.
+            const tableOk = scene.type === "comparison" && tableUsable(scene.table);
+            const showPoints = (CARD_TYPES.includes(scene.type) && !tableOk) || scene.points.some(Boolean);
+            const upload = scene.media ? uploadById.get(scene.media) : undefined;
+            const canShowUpload = MEDIA_SCENE_TYPES.includes(scene.type);
+            const wordLimit = upload && scene.seconds ? mediaWordLimit(scene.seconds) : null;
             return (
               <Card key={index} className="mb-3">
                 <Card.Header className="d-flex flex-wrap align-items-center gap-2">
@@ -685,7 +778,11 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                     size="sm"
                     style={{ width: 170 }}
                     value={scene.type}
-                    onChange={(e) => updateScene(index, { type: e.target.value as SceneType })}
+                    onChange={(e) => {
+                      const type = e.target.value as SceneType;
+                      // Only intro and photo scenes show the editor's uploads.
+                      updateScene(index, MEDIA_SCENE_TYPES.includes(type) ? { type } : { type, media: undefined, seconds: undefined });
+                    }}
                   >
                     {SCENE_TYPES.map((t) => (
                       <option key={t} value={t}>
@@ -693,8 +790,10 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                       </option>
                     ))}
                   </Form.Select>
-                  <span className="small text-muted">
-                    {words} words · ~{secondsFor(words)} sec
+                  <span className={`small ${wordLimit !== null && words > wordLimit ? "text-danger" : "text-muted"}`}>
+                    {upload && scene.seconds
+                      ? `${words} of ${wordLimit} words · ${scene.seconds} sec (set)`
+                      : `${words} words · ~${secondsFor(words)} sec`}
                   </span>
                   <Button
                     size="sm"
@@ -741,7 +840,17 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                         className="bg-dark rounded mb-2 d-flex align-items-center justify-content-center"
                         style={{ aspectRatio: "16 / 9", overflow: "hidden" }}
                       >
-                        {scene.image >= 0 && images[scene.image] ? (
+                        {upload ? (
+                          <div className="position-relative w-100 h-100">
+                            {upload.thumb_url && (
+                              <img src={upload.thumb_url} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                            )}
+                            <Badge bg="warning" text="dark" className="position-absolute top-0 start-0 m-1">
+                              {upload.id} · your {upload.type === "video" ? "video" : "photo"} ·{" "}
+                              {MEDIA_KIND_LABELS[upload.kind]}
+                            </Badge>
+                          </div>
+                        ) : scene.image >= 0 && images[scene.image] ? (
                           <img
                             src={images[scene.image].url}
                             alt=""
@@ -756,11 +865,30 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                       <div className="d-flex flex-wrap gap-1">
                         <button
                           type="button"
-                          className={`btn btn-sm ${scene.image < 0 ? "btn-primary" : "btn-outline-secondary"}`}
-                          onClick={() => updateScene(index, { image: -1 })}
+                          className={`btn btn-sm ${scene.image < 0 && !upload ? "btn-primary" : "btn-outline-secondary"}`}
+                          onClick={() => updateScene(index, { image: -1, media: undefined, seconds: undefined })}
                         >
                           None
                         </button>
+                        {canShowUpload &&
+                          uploads.map((m) => (
+                            <img
+                              key={m.id}
+                              src={m.thumb_url || ""}
+                              alt={m.id}
+                              title={`${m.id}: your ${m.type} (${MEDIA_KIND_LABELS[m.kind]}${m.note ? `, ${m.note}` : ""}), ${m.seconds} sec`}
+                              loading="lazy"
+                              onClick={() => updateScene(index, { media: m.id, seconds: m.seconds, image: -1 })}
+                              style={{
+                                width: 56,
+                                height: 36,
+                                objectFit: "cover",
+                                cursor: "pointer",
+                                border: scene.media === m.id ? "3px solid #ffc107" : "1px dashed #ffc107",
+                                borderRadius: 3,
+                              }}
+                            />
+                          ))}
                         {images.map((img, i) => (
                           <img
                             key={img.url}
@@ -768,18 +896,38 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                             alt={`Photo ${i}`}
                             title={`Photo ${i} (${img.source})`}
                             loading="lazy"
-                            onClick={() => updateScene(index, { image: i })}
+                            onClick={() => updateScene(index, { image: i, media: undefined, seconds: undefined })}
                             style={{
                               width: 56,
                               height: 36,
                               objectFit: "cover",
                               cursor: "pointer",
-                              border: scene.image === i ? "3px solid #0d6efd" : "1px solid #ccc",
+                              border: !upload && scene.image === i ? "3px solid #0d6efd" : "1px solid #ccc",
                               borderRadius: 3,
                             }}
                           />
                         ))}
                       </div>
+                      {upload && (
+                        <div className="d-flex align-items-center gap-2 mt-2">
+                          <Form.Label className="small mb-0">Seconds</Form.Label>
+                          <Form.Select
+                            size="sm"
+                            style={{ width: 80 }}
+                            value={scene.seconds ?? upload.seconds}
+                            onChange={(e) => updateScene(index, { seconds: clampSeconds(e.target.value, upload.seconds) })}
+                          >
+                            {SECOND_CHOICES.map((n) => (
+                              <option key={n} value={n}>
+                                {n}
+                              </option>
+                            ))}
+                          </Form.Select>
+                          {upload.type === "video" && upload.duration && (scene.seconds ?? 0) > upload.duration + 0.5 && (
+                            <span className="small text-muted">clip repeats</span>
+                          )}
+                        </div>
+                      )}
                     </Col>
                     <Col md={8}>
                       <Form.Group className="mb-2">
@@ -798,7 +946,28 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                           value={scene.narration}
                           onChange={(e) => updateScene(index, { narration: e.target.value })}
                         />
+                        {wordLimit !== null && words > wordLimit && (
+                          <Form.Text className="text-danger">
+                            Longer than fits in {scene.seconds} seconds (about {wordLimit} words). The voice is
+                            read a little faster to fit; if it still doesn&apos;t fit, the scene runs longer.
+                          </Form.Text>
+                        )}
                       </Form.Group>
+                      {scene.type === "comparison" && (
+                        <Form.Group className="mb-2">
+                          <Form.Label className="small mb-1">
+                            Comparison table: first line the column names, then one line per model (this
+                            vehicle first). Separate cells with |
+                          </Form.Label>
+                          <TableEditor table={scene.table} onChange={(table) => updateScene(index, { table })} />
+                          {!tableOk && (
+                            <Form.Text className="text-danger">
+                              The table needs at least two column names and one model line. Until then the
+                              card shows the points below instead, and an incomplete table is dropped when you save.
+                            </Form.Text>
+                          )}
+                        </Form.Group>
+                      )}
                       {showPoints && (
                         <Row className="g-2">
                           <Col md={scene.type === "pros_cons" ? 6 : 12}>

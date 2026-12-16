@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import sharp from "sharp";
-import type { ScriptScene } from "./types";
+import type { ComparisonTable, ScriptScene } from "./types";
 
 // Draws the pictures for each scene of a review video (server only):
 //  - a background (photo, blurred photo or brand gradient), drawn at twice the
@@ -90,7 +90,7 @@ export async function preparePhoto(raw: Buffer): Promise<Photo | null> {
   }
 }
 
-type Rect = { x: number; y: number; w: number; h: number };
+export type Rect = { x: number; y: number; w: number; h: number };
 
 async function gradientBackground(w: number, h: number): Promise<Buffer> {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">
@@ -399,6 +399,7 @@ async function drawWatermark(o: Overlay, L: Layout) {
 const CARD_HEADINGS: Partial<Record<ScriptScene["type"], string>> = {
   specs: "Key specifications",
   price: "Price",
+  comparison: "How it compares",
   pros_cons: "Pros and cons",
   verdict: "Verdict",
   outro: "Read the full review",
@@ -549,6 +550,92 @@ async function drawProsCons(o: Overlay, L: Layout, scene: ScriptScene) {
   placeCard(o, L, header, body, gap);
 }
 
+/** Comparison card: a table in 16:9; one block per model in 9:16, where a table would be too narrow. */
+async function drawComparison(o: Overlay, L: Layout, scene: ScriptScene) {
+  const table = scene.table;
+  if (!table) return drawListCard(o, L, scene);
+  const header = await cardHeader(L, scene.heading || CARD_HEADINGS.comparison!);
+  const gap = L.portrait ? 60 : 50;
+  const maxHeight = L.bottom - L.top - header.height - gap;
+  const body = await fit(
+    (size) => (L.portrait ? comparisonStack(table, size, L.textWidth) : comparisonTable(table, size, L.W - 2 * L.marginX)),
+    L.portrait ? 46 : 44,
+    22,
+    maxHeight
+  );
+  placeCard(o, L, header, body, gap);
+}
+
+async function comparisonTable(table: ComparisonTable, size: number, width: number): Promise<Block> {
+  const n = table.columns.length;
+  const firstW = Math.round(width * (n > 3 ? 0.3 : 0.36));
+  const otherW = Math.floor((width - firstW) / (n - 1));
+  const colX = (i: number) => (i === 0 ? 0 : firstW + (i - 1) * otherW);
+  const colW = (i: number) => (i === 0 ? firstW : otherW);
+  const padX = Math.round(size * 0.5);
+  const padY = Math.round(size * 0.42);
+
+  const row = async (
+    cells: string[],
+    style: (column: number) => Omit<TextStyle, "width">,
+    shapes: (height: number) => Shape[]
+  ): Promise<Block> => {
+    const texts: Placed[] = [];
+    let tallest = 0;
+    for (let i = 0; i < n; i++) {
+      const image = await renderText(cells[i] || "—", { ...style(i), width: colW(i) - 2 * padX });
+      if (!image) continue;
+      texts.push({ image, x: colX(i) + padX, y: padY });
+      tallest = Math.max(tallest, image.height);
+    }
+    const height = tallest + 2 * padY;
+    return { texts, shapes: shapes(height), width, height };
+  };
+
+  const head = await row(
+    table.columns.map((c) => c.toUpperCase()),
+    () => ({ size: Math.round(size * 0.6), bold: true, colour: COLOURS.muted, letterSpacing: 2 }),
+    (h) => [{ x: 0, y: h - 3, w: width, h: 3, fill: COLOURS.accent, opacity: 0.8 }]
+  );
+  const rows: Block[] = [];
+  for (let r = 0; r < table.rows.length; r++) {
+    const cells = table.rows[r];
+    const ours = r === 0;
+    rows.push(
+      await row(
+        cells,
+        (i) => ({ size, bold: i === 0 || ours, colour: i === 0 && ours ? COLOURS.accent : COLOURS.white }),
+        (h) =>
+          ours
+            ? [
+                { x: 0, y: 0, w: width, h, fill: COLOURS.accent, opacity: 0.14, radius: 10 },
+                { x: 0, y: 0, w: 8, h, fill: COLOURS.accent, radius: 4 },
+              ]
+            : [{ x: 0, y: h - 2, w: width, h: 2, fill: COLOURS.white, opacity: 0.15 }]
+      )
+    );
+  }
+  return stack([head, ...rows], Math.round(size * 0.2));
+}
+
+async function comparisonStack(table: ComparisonTable, size: number, width: number): Promise<Block> {
+  const blocks: Block[] = [];
+  for (let r = 0; r < table.rows.length; r++) {
+    const cells = table.rows[r];
+    const ours = r === 0;
+    const name = await renderText(cells[0], { size, width: width - 32, bold: true, colour: ours ? COLOURS.accent : COLOURS.white });
+    const figures = table.columns
+      .slice(1)
+      .map((label, i) => `${label}: ${cells[i + 1] || "—"}`)
+      .join("   ·   ");
+    const detail = await renderText(figures, { size: Math.round(size * 0.78), width: width - 32, colour: COLOURS.muted });
+    const block = stack([textBlock(name, 32), textBlock(detail, 32)], Math.round(size * 0.3));
+    block.shapes.push({ x: 0, y: 0, w: 8, h: block.height, fill: ours ? COLOURS.accent : COLOURS.muted, radius: 4, opacity: ours ? 1 : 0.5 });
+    blocks.push(block);
+  }
+  return stack(blocks, Math.round(size * 0.9));
+}
+
 async function drawOutro(o: Overlay, L: Layout, scene: ScriptScene) {
   const heading = await fit(
     (size) =>
@@ -603,6 +690,12 @@ export type SceneArt = {
   background: Buffer;
   /** Transparent PNG at the video size. */
   overlay: Buffer;
+  /**
+   * Where the photo sits, at the video size, on intro and photo scenes that have
+   * one: "cover" fills the frame, "fill" is the whole photo on a blurred copy.
+   * A video clip scene is laid out the same way, from a still of the clip.
+   */
+  placement?: { mode: "cover" | "fill"; rect: Rect };
 };
 
 /** Draws one scene for one format. */
@@ -622,11 +715,13 @@ export async function drawScene(
   let background: Buffer;
   let rect: Rect | null = null;
   let mode = "none";
+  let placement: SceneArt["placement"];
   if (isPhotoScene && photo) {
     const bg = await photoBackground(photo, L.W, L.H);
     background = bg.data;
     rect = bg.rect;
     mode = bg.mode;
+    placement = { mode: bg.mode, rect: bg.rect };
   } else if (photo) {
     background = await blurredBackground(photo, bgW, bgH, 0.33);
   } else {
@@ -643,6 +738,9 @@ export async function drawScene(
     case "pros_cons":
       await drawProsCons(overlay, L, scene);
       break;
+    case "comparison":
+      await drawComparison(overlay, L, scene);
+      break;
     case "outro":
       await drawOutro(overlay, L, scene);
       break;
@@ -653,7 +751,7 @@ export async function drawScene(
   // The closing card shows the large logo instead.
   if (scene.type !== "outro") await drawWatermark(overlay, L);
 
-  return { background, overlay: await overlay.render() };
+  return { background, overlay: await overlay.render(), ...(placement ? { placement } : {}) };
 }
 
 // ---------------------------------------------------------------------------

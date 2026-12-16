@@ -4,7 +4,14 @@ import { ensureVideoWorker } from "./autostart";
 import { runResearch } from "./research";
 import { runScript } from "./script";
 import { friendlyError, usageFromError, type UsageTotals } from "./claude";
-import { DEFAULT_VOICE, isLengthPreset, type ResearchResult } from "./types";
+import {
+  DEFAULT_VOICE,
+  isLengthPreset,
+  normalizeMedia,
+  parseKeywords,
+  type MediaItem,
+  type ResearchResult,
+} from "./types";
 
 /**
  * Background steps for review videos.
@@ -76,14 +83,16 @@ function launch(videoId: number, firstStep: Step, render: boolean) {
 }
 
 async function loadRow(videoId: number) {
-  const [rows]: any = await db.execute(
-    `SELECT id, post_id, length_preset, research_json, script_instructions
-     FROM review_videos WHERE id = ?`,
-    [videoId]
-  );
+  // SELECT * so the media columns are read when migration 010 has been run.
+  const [rows]: any = await db.execute(`SELECT * FROM review_videos WHERE id = ?`, [videoId]);
   const row = rows?.[0];
   if (!row) throw new Error("This video record no longer exists.");
   return row;
+}
+
+/** The editor's uploads saved with a video (none before migration 010). */
+export function mediaOf(row: { media_json?: unknown }): MediaItem[] {
+  return normalizeMedia(parseJson<unknown[]>(row.media_json));
 }
 
 async function recordUsage(videoId: number, usage: UsageTotals) {
@@ -111,7 +120,10 @@ async function researchStep(videoId: number, ctx: { step: Step }) {
   if (!article) throw new Error("The article for this video no longer exists.");
   const preset = isLengthPreset(row.length_preset) ? row.length_preset : "standard";
 
-  const { result, usage } = await runResearch(article, preset);
+  const competitorNotes = mediaOf(row)
+    .filter((item) => item.kind === "competitor")
+    .map((item) => item.note);
+  const { result, usage } = await runResearch(article, preset, { competitorNotes });
   await recordUsage(videoId, usage);
 
   // Straight on to the script. Web facts are used as found (all approved); the
@@ -138,7 +150,8 @@ async function scriptStep(videoId: number, ctx: { step: Step }) {
     article,
     preset,
     approvedFacts,
-    row.script_instructions ? String(row.script_instructions) : null
+    row.script_instructions ? String(row.script_instructions) : null,
+    { media: mediaOf(row), keywords: parseKeywords(row.keywords) }
   );
   await recordUsage(videoId, usage);
 

@@ -7,6 +7,7 @@ import { estimateCostUsd } from "@/lib/reviewVideo/claude";
 import {
   isJobRunning,
   markIfInterrupted,
+  mediaOf,
   parseJson,
   rendersWhenScripted,
   startResearchJob,
@@ -18,6 +19,7 @@ import {
   TTS_USD_PER_MINUTE,
   isTtsVoice,
   normalizeScript,
+  parseKeywords,
   type ResearchResult,
   type VideoScript,
 } from "@/lib/reviewVideo/types";
@@ -90,6 +92,14 @@ export async function GET(req: NextRequest, { params }: Params) {
         research: parseJson<ResearchResult>(row.research_json),
         script: parseJson<VideoScript>(row.script_json),
         script_instructions: row.script_instructions || "",
+        // The editor's own photos and clips, and keywords (migration 010).
+        media_available: "media_json" in row,
+        media: mediaOf(row).map((item) => ({
+          ...item,
+          url: publicUrl(item.key),
+          thumb_url: publicUrl(item.thumb_key),
+        })),
+        keywords: parseKeywords(row.keywords),
         failed_step: row.failed_step,
         error_message: row.error_message,
         usage: {
@@ -229,7 +239,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         const article = await loadArticleForVideo(Number(row.post_id));
         let script: VideoScript;
         try {
-          script = normalizeScript(body.script, article?.images.length ?? 0);
+          script = normalizeScript(body.script, article?.images.length ?? 0, mediaOf(row));
         } catch (err: any) {
           return NextResponse.json({ error: err.message }, { status: 400 });
         }

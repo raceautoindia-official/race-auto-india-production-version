@@ -5,11 +5,9 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import axios from "axios";
-import { useRouter } from "next/navigation";
-import { Badge, Button, Form, InputGroup, Modal } from "react-bootstrap";
-import { toast } from "react-toastify";
+import { Badge, Button, Form, InputGroup } from "react-bootstrap";
 import { formatDate } from "@/components/Time";
-import { LENGTH_PRESETS, TYPICAL_MINUTES, type LengthPreset } from "@/lib/reviewVideo/types";
+import CreateVideoDialog, { type CreateTarget } from "./CreateVideoDialog";
 import { StatusBadge } from "./StatusBadge";
 
 type Row = {
@@ -28,7 +26,6 @@ type Row = {
 const API = `${process.env.NEXT_PUBLIC_BACKEND_URL}api/admin/review-videos`;
 
 export default function ReviewVideoList() {
-  const router = useRouter();
   const [rows, setRows] = useState<Row[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -37,9 +34,7 @@ export default function ReviewVideoList() {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [startFor, setStartFor] = useState<Row | null>(null);
-  const [preset, setPreset] = useState<LengthPreset>("standard");
-  const [starting, setStarting] = useState(false);
+  const [startFor, setStartFor] = useState<CreateTarget | null>(null);
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
@@ -64,25 +59,14 @@ export default function ReviewVideoList() {
     load();
   }, [page, search]);
 
-  const startVideo = async () => {
-    if (!startFor) return;
-    setStarting(true);
-    try {
-      const res = await axios.post(API, { post_id: startFor.id, length_preset: preset });
-      router.push(`/admin/ai-powered/review-videos/${res.data.id}`);
-    } catch (err: any) {
-      toast.error(err?.response?.data?.error || "Could not start the video");
-      setStarting(false);
-    }
-  };
-
   return (
     <div className="my-3">
       <h4>Review Videos</h4>
       <p className="text-muted">
-        Articles marked as reviews. Click Create video and the finished videos are made for
-        you: Claude researches anything missing and writes the script, then the 16:9 and 9:16
-        MP4s are rendered. You can edit the script and render again afterwards. Mark
+        Articles marked as reviews. Click Create video, add your own photos, videos and keywords
+        if you have them, and the finished videos are made for you: Claude researches anything
+        missing (rivals included) and writes the script, then the 16:9 and 9:16 MP4s are
+        rendered. You can edit the script and render again afterwards. Mark
         articles as reviews with the Review tick box on the article form, or from{" "}
         <Link href="/admin/article/reviews">Articles › Find Reviews</Link>.
       </p>
@@ -185,10 +169,7 @@ export default function ReviewVideoList() {
                     size="sm"
                     variant={row.video_id ? "outline-primary" : "success"}
                     className="mb-1"
-                    onClick={() => {
-                      setPreset("standard");
-                      setStartFor(row);
-                    }}
+                    onClick={() => setStartFor({ id: row.id, title: row.title, video_id: row.video_id })}
                   >
                     {row.video_id ? "New version" : "Create video"}
                   </Button>
@@ -217,41 +198,7 @@ export default function ReviewVideoList() {
         </div>
       )}
 
-      <Modal show={!!startFor} onHide={() => !starting && setStartFor(null)} centered>
-        <Modal.Header closeButton={!starting}>
-          <Modal.Title>Create review video</Modal.Title>
-        </Modal.Header>
-        <Modal.Body>
-          <p className="mb-3">{startFor?.title}</p>
-          <Form.Label>Length</Form.Label>
-          {(Object.keys(LENGTH_PRESETS) as LengthPreset[]).map((key) => (
-            <Form.Check
-              key={key}
-              type="radio"
-              id={`preset-${key}`}
-              name="preset"
-              label={LENGTH_PRESETS[key].label}
-              checked={preset === key}
-              onChange={() => setPreset(key)}
-            />
-          ))}
-          <p className="text-muted small mt-3 mb-0">
-            Claude checks the article (searching the web only if something is missing) and
-            writes the script, then the 16:9 and 9:16 videos are made, with no more clicks.
-            This usually takes {TYPICAL_MINUTES.oneClick[preset]} minutes in total and costs well under $1. You
-            can leave the page and come back. Afterwards you can edit the script, change the
-            voice and render again.
-          </p>
-        </Modal.Body>
-        <Modal.Footer>
-          <Button variant="secondary" disabled={starting} onClick={() => setStartFor(null)}>
-            Cancel
-          </Button>
-          <Button variant="success" disabled={starting} onClick={startVideo}>
-            {starting ? "Starting..." : "Create video"}
-          </Button>
-        </Modal.Footer>
-      </Modal>
+      <CreateVideoDialog target={startFor} onClose={() => setStartFor(null)} />
     </div>
   );
 }

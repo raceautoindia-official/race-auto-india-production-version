@@ -17,14 +17,17 @@ import {
   type VideoFormat,
 } from "./frames";
 import { downloadImage } from "./images";
+import { downloadMediaObject, hdrToSdr, probeVideo, readMediaObject } from "./media";
 import { scriptHash } from "./outputs";
 import { buildCaptions, toSrt, type Caption } from "./subtitles";
 import { PCM_BYTES_PER_SAMPLE, PCM_SAMPLE_RATE, pcmSeconds, speakPcm, transcribeWords, type TimedWord } from "./tts";
 import {
   DEFAULT_VOICE,
   isTtsVoice,
+  normalizeMedia,
   normalizeScript,
   type ArticleImage,
+  type MediaItem,
   type ScriptScene,
   type TtsVoice,
   type VideoScript,
@@ -80,6 +83,8 @@ export type RenderJob = {
   voice: string | null;
   /** Burn subtitles into the videos (1/0). Null when the column doesn't exist yet: defaults to on. */
   subtitles?: number | boolean | null;
+  /** The editor's uploads (JSON). Missing before migration 010. */
+  media_json?: string | null;
 };
 
 export type RenderContext = {
@@ -127,6 +132,84 @@ export async function loadPhotos(script: VideoScript, images: ArticleImage[]): P
   return photos;
 }
 
+/** The editor's uploads used by the script: photos, and video clips saved in the render folder. */
+export type LoadedMedia = {
+  photos: Map<string, Photo>;
+  /** Each video upload: its file, and any filters it needs (HDR phone clips get normal colour). Its photo is a still from the clip, for the layout and thumbnail. */
+  videos: Map<string, ClipFile>;
+};
+
+export type ClipFile = { path: string; colour: string };
+
+const noMedia = (): LoadedMedia => ({ photos: new Map(), videos: new Map() });
+
+/** A still from a video clip (FFmpeg turns phone videos upright), at most 1920 pixels on the long side. */
+async function stillFromVideo(clip: ClipFile, atSeconds: number, signal: AbortSignal): Promise<Buffer> {
+  const still = `${clip.path}-still.jpg`;
+  await runFfmpeg(
+    [
+      "-ss", atSeconds.toFixed(2),
+      "-i", clip.path,
+      "-frames:v", "1",
+      "-vf", ["scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))'", clip.colour].filter(Boolean).join(","),
+      "-q:v", "2",
+      still,
+    ],
+    { signal }
+  );
+  try {
+    return await fs.promises.readFile(still);
+  } finally {
+    await fs.promises.rm(still, { force: true });
+  }
+}
+
+/**
+ * Downloads the editor's uploads that the script uses. Unlike article photos,
+ * an upload that can't be loaded stops the render with a clear message: the
+ * editor chose it, so it shouldn't quietly go missing.
+ */
+export async function loadMedia(
+  script: VideoScript,
+  media: MediaItem[],
+  dir: string,
+  signal: AbortSignal
+): Promise<LoadedMedia> {
+  const used = new Set(script.scenes.map((s) => s.media).filter(Boolean));
+  const items = media.filter((item) => used.has(item.id));
+  const loaded = noMedia();
+  // Every download ends before this returns, even after a failure, so nothing
+  // is still writing into the render folder when it is removed.
+  const failures: unknown[] = [];
+  await mapLimit(items, 3, async (item) => {
+    if (failures.length) return;
+    const label = `Upload ${item.id}${item.note ? ` (${item.note})` : ""}`;
+    try {
+      signal.throwIfAborted();
+      if (item.type === "photo") {
+        const photo = await preparePhoto(await readMediaObject(item.key, signal));
+        if (!photo) throw new Error("the photo can't be read");
+        loaded.photos.set(item.id, photo);
+        return;
+      }
+      const ext = (item.key.split(".").pop() || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const file = path.join(dir, `media-${item.id}.${ext}`);
+      await downloadMediaObject(item.key, file, signal);
+      const probe = await probeVideo(file);
+      if (!probe) throw new Error("no video found in the file");
+      const clip: ClipFile = { path: file, colour: await hdrToSdr(probe.hdr) };
+      const still = await preparePhoto(await stillFromVideo(clip, Math.min(1, (probe.duration || 2) / 2), signal));
+      if (!still) throw new Error("the video can't be read");
+      loaded.photos.set(item.id, still);
+      loaded.videos.set(item.id, clip);
+    } catch (err) {
+      failures.push(signal.aborted ? err : new Error(`${label} could not be loaded: ${(err as Error).message}`));
+    }
+  });
+  if (failures.length) throw failures[0];
+  return loaded;
+}
+
 type Timing = { frames: number; leadSeconds: number };
 
 type VoicedScene = {
@@ -148,13 +231,23 @@ async function voiceScene(
   voice: TtsVoice,
   limits: { speech: Limiter; timing: Limiter },
   ctx: RenderContext,
-  signal: AbortSignal
+  signal: AbortSignal,
+  dir: string
 ): Promise<VoicedScene> {
-  const speech = await limits.speech(() => {
+  let speech = await limits.speech(() => {
     signal.throwIfAborted();
     return speakPcm(scene.narration, voice, signal);
   });
   ctx.voiceSeconds += pcmSeconds(speech);
+
+  // A scene with the editor's photo or clip lasts a set time. Narration a little
+  // too long for it is read slightly faster (up to 1.25x) to fit.
+  const fixed = fixedSeconds(scene);
+  if (fixed && speech.length) {
+    const room = fixed - leadFor(index) - MEDIA_TAIL;
+    const factor = room > 0 ? Math.min(MAX_SPEED_UP, pcmSeconds(speech) / room) : 1;
+    if (factor > 1.01) speech = await speedUp(speech, factor, path.join(dir, `speech-${index}`), signal);
+  }
 
   let heard: TimedWord[] | null = null;
   if (speech.length) {
@@ -170,7 +263,7 @@ async function voiceScene(
   }
 
   // The voice starts after the scene's lead-in pause.
-  const timing = sceneTiming(speech, index, count);
+  const timing = sceneTiming(speech, index, count, fixed);
   const clipEnd = timing.frames / FPS - 0.05;
   const captions = buildCaptions(scene.narration, pcmSeconds(speech), heard).map((c) => ({
     text: c.text,
@@ -180,11 +273,47 @@ async function voiceScene(
   return { speech, timing, captions };
 }
 
-/** Scene length: a short pause, the narration, then a pause before the next scene. */
-function sceneTiming(speech: Buffer, index: number, count: number): Timing {
+/** Pause before the voice starts in a scene. */
+const leadFor = (index: number) => (index === 0 ? 0.7 : 0.35);
+/** Pause after the voice in a fixed-length (media) scene. */
+const MEDIA_TAIL = 0.3;
+const MAX_SPEED_UP = 1.25;
+
+/** The set length of a scene showing the editor's upload, or null for a normal scene. */
+function fixedSeconds(scene: ScriptScene): number | null {
+  return scene.media && scene.seconds ? scene.seconds : null;
+}
+
+/** Plays speech faster without raising the pitch (FFmpeg atempo). */
+async function speedUp(pcm: Buffer, factor: number, base: string, signal: AbortSignal): Promise<Buffer> {
+  const pcmArgs = ["-f", "s16le", "-ar", String(PCM_SAMPLE_RATE), "-ac", "1"];
+  const inPath = `${base}-in.pcm`;
+  const outPath = `${base}-fast.pcm`;
+  try {
+    await fs.promises.writeFile(inPath, pcm);
+    await runFfmpeg([...pcmArgs, "-i", inPath, "-filter:a", `atempo=${factor.toFixed(3)}`, ...pcmArgs, outPath], { signal });
+    return await fs.promises.readFile(outPath);
+  } finally {
+    await Promise.all([inPath, outPath].map((file) => fs.promises.rm(file, { force: true })));
+  }
+}
+
+/**
+ * Scene length: a short pause, the narration, then a pause before the next
+ * scene. A scene with the editor's upload lasts exactly its set seconds, unless
+ * its narration (already sped up) still doesn't fit; then it is just long enough.
+ */
+function sceneTiming(speech: Buffer, index: number, count: number, fixed: number | null = null): Timing {
   const spoken = pcmSeconds(speech);
+  if (fixed) {
+    if (spoken <= 0) return { frames: Math.round(fixed * FPS), leadSeconds: 0 };
+    // A voice a fraction over (after speeding up) just shortens the closing pause.
+    const needed = leadFor(index) + spoken + MEDIA_TAIL;
+    const fits = needed <= fixed + MEDIA_TAIL * 0.6;
+    return { frames: fits ? Math.round(fixed * FPS) : Math.ceil(needed * FPS), leadSeconds: leadFor(index) };
+  }
   if (spoken <= 0) return { frames: 4 * FPS, leadSeconds: 0 }; // silent scene
-  const lead = index === 0 ? 0.7 : 0.35;
+  const lead = leadFor(index);
   const tail = index === count - 1 ? 1.4 : 0.55;
   const seconds = Math.max(2.5, lead + spoken + tail);
   return { frames: Math.ceil(seconds * FPS), leadSeconds: lead };
@@ -230,14 +359,15 @@ async function renderClip(
   dir: string,
   signal: AbortSignal,
   subtitles: { image: SubtitleImage; start: number; end: number }[] = [],
-  threads = 1
+  threads = 1,
+  clip: ClipFile | null = null
 ): Promise<string> {
   const { width, height } = FORMATS[format];
   const name = `${format}-${String(index).padStart(3, "0")}`;
   const bgPath = path.join(dir, `${name}-bg.jpg`);
   const overlayPath = path.join(dir, `${name}-text.png`);
   const clipPath = path.join(dir, `${name}.mp4`);
-  await fs.promises.writeFile(bgPath, art.background);
+  if (!clip) await fs.promises.writeFile(bgPath, art.background);
   await fs.promises.writeFile(overlayPath, art.overlay);
   const subtitlePaths = await Promise.all(
     subtitles.map(async (sub, k) => {
@@ -255,7 +385,9 @@ async function renderClip(
   // The overlays blend in the video's own pixel format (yuv420): with "auto" FFmpeg
   // converted every frame and back, which made the filters about three times slower.
   const steps = [
-    `[0:v]format=yuv420p,zoompan=z='${move.z}':x='${move.x}':y='${move.y}':d=${frames}:s=${width}x${height}:fps=${FPS},setsar=1[bg]`,
+    clip
+      ? clipBackground(art, width, height, clip.colour)
+      : `[0:v]format=yuv420p,zoompan=z='${move.z}':x='${move.x}':y='${move.y}':d=${frames}:s=${width}x${height}:fps=${FPS},setsar=1[bg]`,
     `[bg][1:v]overlay=0:0:format=yuv420[s0]`,
   ];
   subtitles.forEach((sub, k) => {
@@ -272,7 +404,8 @@ async function renderClip(
     [
       // The filters are light now; one thread for them leaves the cores to the other scenes.
       "-filter_complex_threads", "1",
-      "-i", bgPath,
+      // A clip shorter than its scene plays again from the start.
+      ...(clip ? ["-stream_loop", "-1", "-i", clip.path] : ["-i", bgPath]),
       "-i", overlayPath,
       ...subtitlePaths.flatMap((file) => ["-i", file]),
       "-filter_complex", filter,
@@ -293,6 +426,34 @@ async function renderClip(
   );
   await Promise.all([bgPath, overlayPath, ...subtitlePaths].map((file) => fs.promises.rm(file, { force: true })));
   return clipPath;
+}
+
+const even = (n: number) => Math.max(2, 2 * Math.round(n / 2));
+
+/**
+ * FFmpeg filters that turn the editor's clip into the scene background, laid
+ * out like a photo: filling the frame, or whole on a blurred, darkened copy of
+ * itself when its shape is far from the frame's.
+ */
+function clipBackground(art: SceneArt, width: number, height: number, colour: string): string {
+  // HDR clips are scaled down first (the colour conversion is slow at full size), then given normal colour.
+  const longSide = Math.max(width, height);
+  const input = colour
+    ? `[0:v]fps=${FPS},scale='if(gt(iw,ih),min(iw,${longSide}),-2)':'if(gt(iw,ih),-2,min(ih,${longSide}))',${colour}`
+    : `[0:v]fps=${FPS},format=yuv420p`;
+  const placement = art.placement;
+  if (!placement || placement.mode === "cover") {
+    return `${input},scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1[bg]`;
+  }
+  const { rect } = placement;
+  const smallW = even(width / 8);
+  const smallH = even(height / 8);
+  return [
+    `${input},split=2[clipa][clipb]`,
+    `[clipa]scale=${smallW}:${smallH}:force_original_aspect_ratio=increase,crop=${smallW}:${smallH},boxblur=6:2,lutyuv=y=val*0.5,scale=${width}:${height},setsar=1[blur]`,
+    `[clipb]scale=${even(rect.w)}:${even(rect.h)},setsar=1[fg]`,
+    `[blur][fg]overlay=${Math.round(rect.x)}:${Math.round(rect.y)}:format=yuv420[bg]`,
+  ].join(";");
 }
 
 /** The first scene of the 16:9 video, as a 1280x720 JPEG. */
@@ -326,7 +487,8 @@ export async function makeVideos(
   voice: TtsVoice,
   burnSubtitles: boolean,
   ctx: RenderContext,
-  dir: string
+  dir: string,
+  media: LoadedMedia = noMedia()
 ): Promise<VideoFiles> {
   const scenes = script.scenes;
   const count = scenes.length;
@@ -354,13 +516,18 @@ export async function makeVideos(
   await ctx.progress(progress());
 
   // Every promise below is awaited further down, so none can reject unhandled.
-  const voiced = scenes.map((scene, i) => guard(voiceScene(scene, i, count, voice, limits, ctx, signal)));
+  const voiced = scenes.map((scene, i) => guard(voiceScene(scene, i, count, voice, limits, ctx, signal, dir)));
 
   // Both clips of a scene, started as soon as its voice is ready.
   const clips = scenes.map((scene, i) =>
     guard(
       voiced[i].then(async ({ timing, captions }) => {
-        const photo = scene.image >= 0 ? photos.get(scene.image) || null : null;
+        const photo = scene.media
+          ? media.photos.get(scene.media) || null
+          : scene.image >= 0
+            ? photos.get(scene.image) || null
+            : null;
+        const clip = scene.media ? media.videos.get(scene.media) || null : null;
         // Waits for both clips even when one fails (the failure stops the other
         // at once), so no work is left running once this function has returned.
         const made = await Promise.allSettled(
@@ -378,7 +545,7 @@ export async function makeVideos(
                   }
                 }
                 signal.throwIfAborted();
-                return renderClip(art, scene, i, count, timing.frames, format, dir, signal, subs, threads);
+                return renderClip(art, scene, i, count, timing.frames, format, dir, signal, subs, threads, clip);
               })
             )
           )
@@ -530,9 +697,15 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
   const article = await loadArticleForVideo(Number(job.post_id));
   if (!article) throw new Error("The article for this video no longer exists.");
 
+  let media: MediaItem[] = [];
+  try {
+    media = normalizeMedia(job.media_json ? JSON.parse(job.media_json) : []);
+  } catch {
+    // Unreadable upload list: the scenes that used uploads get a plain background.
+  }
   let script: VideoScript;
   try {
-    script = normalizeScript(JSON.parse(job.script_json), article.images.length);
+    script = normalizeScript(JSON.parse(job.script_json), article.images.length, media);
   } catch (err) {
     throw new Error(`The saved script can't be used: ${(err as Error).message}`);
   }
@@ -544,11 +717,14 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `review-video-${job.id}-`));
   try {
     await ctx.progress("Downloading photos");
-    const photos = await loadPhotos(script, article.images);
+    const [photos, uploads] = await Promise.all([
+      loadPhotos(script, article.images),
+      loadMedia(script, media, dir, ctx.signal),
+    ]);
     ctx.signal.throwIfAborted();
 
     const burnSubtitles = job.subtitles == null ? true : Boolean(Number(job.subtitles));
-    const files = await makeVideos(script, photos, voice, burnSubtitles, ctx, dir);
+    const files = await makeVideos(script, photos, voice, burnSubtitles, ctx, dir, uploads);
 
     await ctx.progress("Uploading the videos");
     const now = new Date();

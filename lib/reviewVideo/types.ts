@@ -80,6 +80,7 @@ export const SCENE_TYPES = [
   "photo",
   "specs",
   "price",
+  "comparison",
   "pros_cons",
   "verdict",
   "outro",
@@ -92,10 +93,14 @@ export const SCENE_TYPE_LABELS: Record<SceneType, string> = {
   photo: "Photo",
   specs: "Specs card",
   price: "Price card",
+  comparison: "Comparison card",
   pros_cons: "Pros & cons card",
   verdict: "Verdict card",
   outro: "Outro",
 };
+
+/** A comparison card's table: column names, then one row per model (the reviewed vehicle first). */
+export type ComparisonTable = { columns: string[]; rows: string[][] };
 
 export type ScriptScene = {
   type: SceneType;
@@ -111,7 +116,135 @@ export type ScriptScene = {
   image: number;
   /** Where the scene's facts come from: "article" and/or fact ids such as "F3". */
   sources: string[];
+  /** An editor upload (a MediaItem id such as "M2") shown instead of a photo. Intro and photo scenes only. */
+  media?: string;
+  /** How long a media scene lasts, in seconds: exactly this long. */
+  seconds?: number;
+  /** Comparison cards only. */
+  table?: ComparisonTable;
 };
+
+// ---------------------------------------------------------------------------
+// Editor uploads: photos and video clips added when creating a video.
+
+export const MEDIA_KINDS = ["exterior", "interior", "competitor"] as const;
+export type MediaKind = (typeof MEDIA_KINDS)[number];
+
+export const MEDIA_KIND_LABELS: Record<MediaKind, string> = {
+  exterior: "Exterior",
+  interior: "Interior",
+  competitor: "Competitor",
+};
+
+export type MediaType = "photo" | "video";
+
+export type MediaItem = {
+  /** "M1", "M2"... in the order the editor arranged them. */
+  id: string;
+  kind: MediaKind;
+  type: MediaType;
+  /** S3 key of the uploaded file. */
+  key: string;
+  /** S3 key of a small JPEG preview. */
+  thumb_key: string;
+  /** How long it shows in the video, in seconds. */
+  seconds: number;
+  /** What it shows, from the editor, e.g. "Dashboard" or "Ashok Leyland 2820". */
+  note: string;
+  /** Shape of the picture as displayed (for videos, after rotation). */
+  width: number;
+  height: number;
+  /** Length of a video clip in seconds (null for photos). */
+  duration: number | null;
+};
+
+/** Uploads live under this S3 folder; anything else is refused. */
+export const MEDIA_KEY_PREFIX = "uploads/review-videos/media/";
+
+export const MEDIA_LIMITS = {
+  maxItems: 20,
+  minSeconds: 2,
+  maxSeconds: 30,
+  photoSeconds: 5,
+  videoSeconds: 8,
+  maxPhotoMb: 25,
+  maxVideoMb: 300,
+  maxKeywords: 12,
+};
+
+export const MEDIA_EXTENSIONS: Record<MediaType, string[]> = {
+  photo: ["jpg", "jpeg", "png", "webp"],
+  video: ["mp4", "mov", "m4v", "webm"],
+};
+
+/** Photo or video, from a file name; null if the type isn't supported. */
+export function mediaTypeOf(fileName: string): MediaType | null {
+  const ext = (fileName.split(".").pop() || "").toLowerCase();
+  if (MEDIA_EXTENSIONS.photo.includes(ext)) return "photo";
+  if (MEDIA_EXTENSIONS.video.includes(ext)) return "video";
+  return null;
+}
+
+/** Whole seconds within the allowed range. */
+export function clampSeconds(value: unknown, fallback: number): number {
+  const n = Math.round(Number(value));
+  const v = Number.isFinite(n) && n > 0 ? n : fallback;
+  return Math.min(MEDIA_LIMITS.maxSeconds, Math.max(MEDIA_LIMITS.minSeconds, v));
+}
+
+/**
+ * Most words of narration that fit a media scene of this length, leaving the
+ * short pauses at the start and end of the scene.
+ */
+export function mediaWordLimit(seconds: number): number {
+  return Math.max(0, Math.floor((seconds - 1) * 2.3));
+}
+
+/** Coerces an untrusted media list (from the form or the database). Renumbers ids M1, M2... */
+export function normalizeMedia(input: unknown): MediaItem[] {
+  const list = Array.isArray(input) ? input : [];
+  const out: MediaItem[] = [];
+  for (const raw of list) {
+    if (out.length >= MEDIA_LIMITS.maxItems) break;
+    const kind = (MEDIA_KINDS as readonly string[]).includes(raw?.kind) ? (raw.kind as MediaKind) : null;
+    const type: MediaType | null = raw?.type === "photo" || raw?.type === "video" ? raw.type : null;
+    const key = typeof raw?.key === "string" ? raw.key.trim() : "";
+    const thumb = typeof raw?.thumb_key === "string" ? raw.thumb_key.trim() : "";
+    const safe = (k: string) => k.startsWith(MEDIA_KEY_PREFIX) && !k.includes("..") && k.length < 300;
+    if (!kind || !type || !safe(key) || !safe(thumb)) continue;
+    const width = Math.round(Number(raw?.width));
+    const height = Math.round(Number(raw?.height));
+    const duration = Number(raw?.duration);
+    out.push({
+      id: `M${out.length + 1}`,
+      kind,
+      type,
+      key,
+      thumb_key: thumb,
+      seconds: clampSeconds(raw?.seconds, type === "video" ? MEDIA_LIMITS.videoSeconds : MEDIA_LIMITS.photoSeconds),
+      note: (typeof raw?.note === "string" ? raw.note : "").replace(/\s+/g, " ").trim().slice(0, 120),
+      width: width > 0 ? width : 1600,
+      height: height > 0 ? height : 900,
+      duration: type === "video" && Number.isFinite(duration) && duration > 0 ? duration : null,
+    });
+  }
+  return out;
+}
+
+/** Keywords from a list or a comma-separated string: trimmed, no repeats. */
+export function parseKeywords(input: unknown): string[] {
+  const parts = Array.isArray(input) ? input : typeof input === "string" ? input.split(/[,\n]/) : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const word = (typeof part === "string" ? part : "").replace(/\s+/g, " ").trim().slice(0, 60);
+    if (!word || seen.has(word.toLowerCase())) continue;
+    seen.add(word.toLowerCase());
+    out.push(word);
+    if (out.length >= MEDIA_LIMITS.maxKeywords) break;
+  }
+  return out;
+}
 
 export type VideoScript = {
   video_title: string;
@@ -146,12 +279,18 @@ export function countWords(text: string): number {
   return trimmed ? trimmed.split(/\s+/).length : 0;
 }
 
+/** Scene types that can show an editor upload. */
+export const MEDIA_SCENE_TYPES: SceneType[] = ["intro", "photo"];
+
+export const COMPARISON_LIMITS = { columns: 5, rows: 5, cellChars: 40 };
+
 /**
  * Coerces an untrusted script (from Claude or from the editor form) into a valid
  * VideoScript. Unknown scene types become "photo"; image indexes outside the
- * image list become -1. Throws if the overall shape is unusable.
+ * image list become -1; media ids not in `media` are dropped. Throws if the
+ * overall shape is unusable.
  */
-export function normalizeScript(input: any, imageCount: number): VideoScript {
+export function normalizeScript(input: any, imageCount: number, media: MediaItem[] = []): VideoScript {
   if (!input || typeof input !== "object" || !Array.isArray(input.scenes)) {
     throw new Error("Script must be an object with a scenes array");
   }
@@ -165,6 +304,7 @@ export function normalizeScript(input: any, imageCount: number): VideoScript {
       .map((item) => str(item, maxLen))
       .filter(Boolean)
       .slice(0, maxItems);
+  const mediaById = new Map(media.map((item) => [item.id, item]));
 
   const scenes: ScriptScene[] = input.scenes.map((scene: any) => {
     const type: SceneType = (SCENE_TYPES as readonly string[]).includes(scene?.type)
@@ -173,7 +313,7 @@ export function normalizeScript(input: any, imageCount: number): VideoScript {
     const imageNum = Number(scene?.image);
     const image =
       Number.isInteger(imageNum) && imageNum >= 0 && imageNum < imageCount ? imageNum : -1;
-    return {
+    const out: ScriptScene = {
       type,
       heading: str(scene?.heading, 120),
       narration: str(scene?.narration, 3000),
@@ -182,6 +322,19 @@ export function normalizeScript(input: any, imageCount: number): VideoScript {
       image,
       sources: strList(scene?.sources, 20, 20),
     };
+    // Optional fields are only added when used, so scripts without them keep
+    // exactly the shape (and the hash) they had before.
+    const item = typeof scene?.media === "string" ? mediaById.get(scene.media.trim()) : undefined;
+    if (item && MEDIA_SCENE_TYPES.includes(type)) {
+      out.media = item.id;
+      out.seconds = clampSeconds(scene?.seconds, item.seconds);
+      out.image = -1;
+    }
+    if (type === "comparison") {
+      const table = normalizeTable(scene?.table, str);
+      if (table) out.table = table;
+    }
+    return out;
   });
 
   return {
@@ -189,4 +342,25 @@ export function normalizeScript(input: any, imageCount: number): VideoScript {
     description: str(input.description, 5000),
     scenes,
   };
+}
+
+/** A comparison table with 2+ columns and 1+ rows, every row as wide as the header; null otherwise. */
+function normalizeTable(input: any, str: (v: unknown, max: number) => string): ComparisonTable | null {
+  const { columns: maxColumns, rows: maxRows, cellChars } = COMPARISON_LIMITS;
+  const columns = (Array.isArray(input?.columns) ? input.columns : [])
+    .slice(0, maxColumns)
+    .map((c: unknown) => str(c, cellChars) || "—");
+  if (columns.length < 2) return null;
+  const rows = (Array.isArray(input?.rows) ? input.rows : [])
+    .filter((row: unknown) => Array.isArray(row))
+    .map((row: unknown[]) => columns.map((_: string, i: number) => str(row[i], cellChars) || "—"))
+    .filter((row: string[]) => row[0] !== "—")
+    .slice(0, maxRows);
+  if (rows.length === 0) return null;
+  return { columns, rows };
+}
+
+/** Seconds a script's fixed-length media scenes add up to. */
+export function mediaSceneSeconds(scenes: ScriptScene[]): number {
+  return scenes.reduce((sum, s) => sum + (s.media && s.seconds ? s.seconds : 0), 0);
 }

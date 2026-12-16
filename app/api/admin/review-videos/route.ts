@@ -3,7 +3,7 @@ import db from "@/lib/db";
 import { requireAdminPermission } from "@/lib/adminAuth";
 import { ensureVideoWorker } from "@/lib/reviewVideo/autostart";
 import { startResearchJob } from "@/lib/reviewVideo/jobs";
-import { isLengthPreset } from "@/lib/reviewVideo/types";
+import { isLengthPreset, normalizeMedia, parseKeywords } from "@/lib/reviewVideo/types";
 import { NextRequest, NextResponse } from "next/server";
 
 const PAGE_SIZE = 20;
@@ -77,7 +77,8 @@ export async function GET(req: NextRequest) {
 
 /**
  * POST /api/admin/review-videos
- * Body: { post_id: number, length_preset: "short" | "standard" | "long" }
+ * Body: { post_id: number, length_preset: "short" | "standard" | "long",
+ *         media?: MediaItem[] (uploads from the form), keywords?: string[] | string }
  * Creates a video record and makes the video in the background, with no stops:
  * research, script, then the render.
  */
@@ -116,11 +117,35 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Article not found" }, { status: 404 });
     }
 
-    const [result]: any = await db.execute(
-      `INSERT INTO review_videos (post_id, status, length_preset, created_by)
-       VALUES (?, 'researching', ?, ?)`,
-      [postId, preset, auth.user.id]
-    );
+    const media = normalizeMedia(body?.media);
+    const keywords = parseKeywords(body?.keywords);
+    let result: any;
+    if (media.length || keywords.length) {
+      try {
+        [result] = await db.execute(
+          `INSERT INTO review_videos (post_id, status, length_preset, created_by, media_json, keywords)
+           VALUES (?, 'researching', ?, ?, ?, ?)`,
+          [postId, preset, auth.user.id, media.length ? JSON.stringify(media) : null, keywords.join(", ") || null]
+        );
+      } catch (err: any) {
+        if (err?.code === "ER_BAD_FIELD_ERROR") {
+          return NextResponse.json(
+            {
+              error:
+                "Your own photos, videos and keywords need a database update first: run db/migrations/010_review_video_media.sql.",
+            },
+            { status: 409 }
+          );
+        }
+        throw err;
+      }
+    } else {
+      [result] = await db.execute(
+        `INSERT INTO review_videos (post_id, status, length_preset, created_by)
+         VALUES (?, 'researching', ?, ?)`,
+        [postId, preset, auth.user.id]
+      );
+    }
     const videoId = Number(result.insertId);
     startResearchJob(videoId, { render: true });
     return NextResponse.json({ id: videoId });

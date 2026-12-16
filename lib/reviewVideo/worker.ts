@@ -47,13 +47,6 @@ type JobRow = RenderJob & {
   hasSubtitleColumns: boolean;
 };
 
-async function subtitleColumnsExist(): Promise<boolean> {
-  const [rows]: any = await db.execute(
-    `SHOW COLUMNS FROM review_videos WHERE Field IN ('subtitles', 'subtitles_key')`
-  );
-  return rows?.length === 2;
-}
-
 /** Thrown when an editor cancels the render from the website. */
 class RenderCancelled extends Error {}
 
@@ -188,14 +181,11 @@ async function claimNextJob(): Promise<JobRow | null> {
     [id]
   );
   if (claimed.affectedRows !== 1) return null;
-  const hasSubtitleColumns = await subtitleColumnsExist();
-  const [rows]: any = await db.execute(
-    `SELECT id, post_id, script_json, voice, output_landscape_key, output_portrait_key, thumbnail_key
-            ${hasSubtitleColumns ? ", subtitles, subtitles_key" : ""}
-     FROM review_videos WHERE id = ?`,
-    [id]
-  );
-  return rows?.[0] ? { ...rows[0], hasSubtitleColumns } : null;
+  // SELECT * picks up the columns of later migrations (subtitles: 009, uploads: 010) once they are run.
+  const [rows]: any = await db.execute(`SELECT * FROM review_videos WHERE id = ?`, [id]);
+  const row = rows?.[0];
+  if (!row) return null;
+  return { ...row, hasSubtitleColumns: "subtitles" in row && "subtitles_key" in row };
 }
 
 async function processJob(job: JobRow, controller: AbortController, isStopping: () => boolean) {
