@@ -41,7 +41,11 @@ export function runFfmpeg(args: string[], opts: { signal?: AbortSignal } = {}): 
     });
     child.on("error", (err: NodeJS.ErrnoException) => {
       if (err.code === "ENOENT") {
-        reject(new Error("FFmpeg was not found. Run npm install, or set FFMPEG_PATH in .env."));
+        reject(
+          new Error(
+            "FFmpeg was not found. On the server, install it with: sudo apt install ffmpeg (or set FFMPEG_PATH in .env)."
+          )
+        );
       } else {
         reject(err);
       }

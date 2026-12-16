@@ -1,6 +1,7 @@
 export const dynamic = "force-dynamic";
 import db from "@/lib/db";
 import { requireAdminPermission } from "@/lib/adminAuth";
+import { ensureVideoWorker } from "@/lib/reviewVideo/autostart";
 import { startResearchJob } from "@/lib/reviewVideo/jobs";
 import { isLengthPreset } from "@/lib/reviewVideo/types";
 import { NextRequest, NextResponse } from "next/server";
@@ -58,6 +59,8 @@ export async function GET(req: NextRequest) {
       `SELECT COUNT(*) AS total FROM posts p WHERE ${whereSql}`,
       params
     );
+    // Resume renders left waiting (for example after a website restart).
+    void ensureVideoWorker();
     return NextResponse.json({
       data: rows,
       total: Number(countRows?.[0]?.total ?? 0),
@@ -75,7 +78,8 @@ export async function GET(req: NextRequest) {
 /**
  * POST /api/admin/review-videos
  * Body: { post_id: number, length_preset: "short" | "standard" | "long" }
- * Creates a video record and starts the research step in the background.
+ * Creates a video record and makes the video in the background, with no stops:
+ * research, script, then the render.
  */
 export async function POST(req: NextRequest) {
   const auth = await requireAdminPermission(req, "ai_powered");
@@ -118,7 +122,7 @@ export async function POST(req: NextRequest) {
       [postId, preset, auth.user.id]
     );
     const videoId = Number(result.insertId);
-    startResearchJob(videoId);
+    startResearchJob(videoId, { render: true });
     return NextResponse.json({ id: videoId });
   } catch (err) {
     const denied = migrationError(err);

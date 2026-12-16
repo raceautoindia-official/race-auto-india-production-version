@@ -2,11 +2,13 @@ export const dynamic = "force-dynamic";
 import db from "@/lib/db";
 import { requireAdminPermission } from "@/lib/adminAuth";
 import { loadArticleForVideo } from "@/lib/reviewVideo/article";
+import { ensureVideoWorker, workerProblem } from "@/lib/reviewVideo/autostart";
 import { estimateCostUsd } from "@/lib/reviewVideo/claude";
 import {
   isJobRunning,
   markIfInterrupted,
   parseJson,
+  rendersWhenScripted,
   startResearchJob,
   startScriptJob,
 } from "@/lib/reviewVideo/jobs";
@@ -67,6 +69,8 @@ export async function GET(req: NextRequest, { params }: Params) {
     await markIfInterrupted(videoId);
     const row = await loadVideo(videoId);
     if (!row) return NextResponse.json({ error: "Video not found" }, { status: 404 });
+    // A queued render needs a worker; start one if none is running.
+    if (row.status === "render_queued") await ensureVideoWorker();
 
     const article = await loadArticleForVideo(Number(row.post_id));
     const [versions]: any = await db.execute(
@@ -95,6 +99,8 @@ export async function GET(req: NextRequest, { params }: Params) {
         },
         cost_usd: estimateCostUsd(row.input_tokens, row.output_tokens, row.web_searches),
         running: isJobRunning(videoId),
+        // A one-click video: the render starts by itself once the script is written.
+        renders_when_scripted: rendersWhenScripted(videoId),
         created_at: row.created_at,
         updated_at: row.updated_at,
         // Rendering (migration 008). These stay empty until it has been run.
@@ -117,6 +123,8 @@ export async function GET(req: NextRequest, { params }: Params) {
         outputs_current: outputsCurrent(row),
         voice_cost_usd: (voiceSeconds / 60) * TTS_USD_PER_MINUTE,
         seconds_since_update: Number(row.seconds_since_update || 0),
+        // Why the video worker could not start, while a render waits for it.
+        worker_problem: row.status === "render_queued" ? workerProblem() : null,
       },
       article: article
         ? {
@@ -147,7 +155,7 @@ export async function GET(req: NextRequest, { params }: Params) {
  *   { action: "save_script", script }                      saves edits (script_ready, done or failed render)
  *   { action: "regenerate_script", instructions?: string } -> scripting
  *   { action: "redo_research" }                            -> researching (clears the script)
- *   { action: "render", voice, subtitles }                 -> render_queued (the video worker picks it up)
+ *   { action: "render", voice, subtitles }                 -> render_queued (starts the video worker if needed)
  *   { action: "cancel_render" }                            render_queued/rendering -> back to the script
  */
 export async function PATCH(req: NextRequest, { params }: Params) {
@@ -168,6 +176,13 @@ export async function PATCH(req: NextRequest, { params }: Params) {
     if (!row) return NextResponse.json({ error: "Video not found" }, { status: 404 });
 
     const busy = isJobRunning(videoId) || BUSY_STATUSES.includes(row.status);
+    // A video that was never made is still in its one-click run: retrying a
+    // failed research or script step (or approving facts left from before) goes
+    // on to render it. A new script asked for from the script editor waits for
+    // the Render button, as does anything after a cancelled render.
+    const render =
+      !row.output_landscape_key &&
+      (row.status === "facts_ready" || (row.status === "failed" && row.failed_step !== "render"));
     const conflict = (message: string) => NextResponse.json({ error: message }, { status: 409 });
     const needsKey = () =>
       !process.env.ANTHROPIC_API_KEY
@@ -205,7 +220,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         if (!(await claim(`research_json = ?, status = 'scripting'`, [JSON.stringify(research)]))) {
           return conflict("A step is already running for this video.");
         }
-        startScriptJob(videoId);
+        startScriptJob(videoId, { render });
         return NextResponse.json({ ok: true });
       }
 
@@ -243,7 +258,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         if (!(await claim(`script_instructions = ?, status = 'scripting'`, [instructions || null]))) {
           return conflict("A step is already running for this video.");
         }
-        startScriptJob(videoId);
+        startScriptJob(videoId, { render });
         return NextResponse.json({ ok: true });
       }
 
@@ -259,7 +274,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         ) {
           return conflict("A step is already running for this video.");
         }
-        startResearchJob(videoId);
+        startResearchJob(videoId, { render });
         return NextResponse.json({ ok: true });
       }
 
@@ -279,11 +294,12 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         const [result]: any = await db.execute(
           `UPDATE review_videos
            SET status = 'render_queued', voice = ?, ${hasSubtitleSetting ? "subtitles = ?," : ""}
-               render_progress = 'Waiting for the video worker', failed_step = NULL, error_message = NULL
+               render_progress = 'Starting the video worker', failed_step = NULL, error_message = NULL
            WHERE id = ? AND ${EDITABLE_SQL}`,
           hasSubtitleSetting ? [voice, subtitles, videoId] : [voice, videoId]
         );
         if (result.affectedRows !== 1) return conflict("This video changed. Reload the page.");
+        await ensureVideoWorker();
         return NextResponse.json({ ok: true });
       }
 

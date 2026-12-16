@@ -35,6 +35,43 @@ import {
 
 const FPS = 30;
 const SAMPLES_PER_FRAME = PCM_SAMPLE_RATE / FPS; // 800: audio and video stay in step frame by frame
+const FORMAT_ORDER: VideoFormat[] = ["landscape", "portrait"];
+/** OpenAI requests at once, for the voice and (separately) for the subtitle timing. */
+const VOICE_REQUESTS = 4;
+/** Memory to allow for each scene being encoded (FFmpeg plus the scene's pictures). */
+const BYTES_PER_ENCODE = 300 * 1024 * 1024;
+
+/**
+ * How many scene clips to encode at once, and how many encoder threads each
+ * gets: one clip per CPU core, at most 4, fewer if memory is short. Several
+ * single-threaded FFmpeg runs side by side use the CPU better than one run
+ * spread over many threads.
+ */
+function encodePlan(): { slots: number; threads: number } {
+  const cpus = Math.max(1, os.cpus().length);
+  const byMemory = Math.max(1, Math.floor(os.freemem() / BYTES_PER_ENCODE));
+  const slots = Math.max(1, Math.min(4, cpus, byMemory));
+  return { slots, threads: Math.max(1, Math.floor(cpus / slots)) };
+}
+
+type Limiter = <T>(task: () => Promise<T>) => Promise<T>;
+
+/** Runs at most `max` tasks at once; the others wait their turn, first come first served. */
+function createLimiter(max: number): Limiter {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async <T,>(task: () => Promise<T>): Promise<T> => {
+    if (active < max) active++;
+    else await new Promise<void>((resolve) => waiting.push(resolve)); // a finished task hands over its place
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
 
 export type RenderJob = {
   id: number;
@@ -90,47 +127,58 @@ export async function loadPhotos(script: VideoScript, images: ArticleImage[]): P
   return photos;
 }
 
-/** Speaks every scene's narration. Returns raw PCM per scene (empty for silent scenes). */
-export async function recordVoiceover(script: VideoScript, voice: TtsVoice, ctx: RenderContext): Promise<Buffer[]> {
-  const total = script.scenes.length;
-  let finished = 0;
-  await ctx.progress(`Recording the voiceover (0 of ${total} scenes)`);
-  return mapLimit(script.scenes, 3, async (scene) => {
-    ctx.signal.throwIfAborted();
-    const pcm = await speakPcm(scene.narration, voice);
-    ctx.voiceSeconds += pcmSeconds(pcm);
-    finished++;
-    await ctx.progress(`Recording the voiceover (${finished} of ${total} scenes)`);
-    return pcm;
-  });
-}
+type Timing = { frames: number; leadSeconds: number };
+
+type VoicedScene = {
+  /** Raw PCM (empty for a silent scene). */
+  speech: Buffer;
+  timing: Timing;
+  /** Subtitles, timed from the start of the scene's clip. */
+  captions: Caption[];
+};
 
 /**
- * Splits each scene's narration into captions timed to the voice. Timing comes
- * from OpenAI speech-to-text; if that fails for a scene, it is estimated.
+ * Speaks one scene's narration and splits it into captions timed to the voice.
+ * Timing comes from OpenAI speech-to-text; if that fails, it is estimated.
  */
-export async function timeCaptions(script: VideoScript, speech: Buffer[], ctx: RenderContext): Promise<Caption[][]> {
-  const total = script.scenes.length;
-  let finished = 0;
-  await ctx.progress(`Timing the subtitles (0 of ${total} scenes)`);
-  return mapLimit(script.scenes, 3, async (scene, i) => {
-    ctx.signal.throwIfAborted();
-    const pcm = speech[i] || Buffer.alloc(0);
-    let heard: TimedWord[] | null = null;
-    if (pcm.length) {
-      try {
-        heard = await transcribeWords(pcm, scene.narration);
-      } catch (err) {
-        console.warn(`Subtitle timing for scene ${i + 1} is estimated: ${(err as Error).message}`);
-      }
-    }
-    finished++;
-    await ctx.progress(`Timing the subtitles (${finished} of ${total} scenes)`);
-    return buildCaptions(scene.narration, pcmSeconds(pcm), heard);
+async function voiceScene(
+  scene: ScriptScene,
+  index: number,
+  count: number,
+  voice: TtsVoice,
+  limits: { speech: Limiter; timing: Limiter },
+  ctx: RenderContext,
+  signal: AbortSignal
+): Promise<VoicedScene> {
+  const speech = await limits.speech(() => {
+    signal.throwIfAborted();
+    return speakPcm(scene.narration, voice, signal);
   });
-}
+  ctx.voiceSeconds += pcmSeconds(speech);
 
-type Timing = { frames: number; leadSeconds: number };
+  let heard: TimedWord[] | null = null;
+  if (speech.length) {
+    try {
+      heard = await limits.timing(() => {
+        signal.throwIfAborted();
+        return transcribeWords(speech, scene.narration, signal);
+      });
+    } catch (err) {
+      if (signal.aborted) throw err;
+      console.warn(`Subtitle timing for scene ${index + 1} is estimated: ${(err as Error).message}`);
+    }
+  }
+
+  // The voice starts after the scene's lead-in pause.
+  const timing = sceneTiming(speech, index, count);
+  const clipEnd = timing.frames / FPS - 0.05;
+  const captions = buildCaptions(scene.narration, pcmSeconds(speech), heard).map((c) => ({
+    text: c.text,
+    start: timing.leadSeconds + c.start,
+    end: Math.min(timing.leadSeconds + c.end, clipEnd),
+  }));
+  return { speech, timing, captions };
+}
 
 /** Scene length: a short pause, the narration, then a pause before the next scene. */
 function sceneTiming(speech: Buffer, index: number, count: number): Timing {
@@ -181,7 +229,8 @@ async function renderClip(
   format: VideoFormat,
   dir: string,
   signal: AbortSignal,
-  subtitles: { image: SubtitleImage; start: number; end: number }[] = []
+  subtitles: { image: SubtitleImage; start: number; end: number }[] = [],
+  threads = 1
 ): Promise<string> {
   const { width, height } = FORMATS[format];
   const name = `${format}-${String(index).padStart(3, "0")}`;
@@ -203,14 +252,16 @@ async function renderClip(
   const fadeIn = index === 0 ? 0.6 : 0.3;
   const fadeOut = index === count - 1 ? 1.0 : 0.3;
   // Background with a slow camera move, then the scene's text, then each subtitle in its time window.
+  // The overlays blend in the video's own pixel format (yuv420): with "auto" FFmpeg
+  // converted every frame and back, which made the filters about three times slower.
   const steps = [
     `[0:v]format=yuv420p,zoompan=z='${move.z}':x='${move.x}':y='${move.y}':d=${frames}:s=${width}x${height}:fps=${FPS},setsar=1[bg]`,
-    `[bg][1:v]overlay=0:0:format=auto[s0]`,
+    `[bg][1:v]overlay=0:0:format=yuv420[s0]`,
   ];
   subtitles.forEach((sub, k) => {
     const start = Math.max(0, sub.start).toFixed(3);
     const end = Math.min(seconds - 0.05, sub.end).toFixed(3);
-    steps.push(`[s${k}][${k + 2}:v]overlay=${sub.image.x}:${sub.image.y}:format=auto:enable='between(t,${start},${end})'[s${k + 1}]`);
+    steps.push(`[s${k}][${k + 2}:v]overlay=${sub.image.x}:${sub.image.y}:format=yuv420:enable='between(t,${start},${end})'[s${k + 1}]`);
   });
   steps.push(
     `[s${subtitles.length}]fade=t=in:st=0:d=${fadeIn},fade=t=out:st=${(seconds - fadeOut).toFixed(3)}:d=${fadeOut},format=yuv420p[v]`
@@ -219,6 +270,8 @@ async function renderClip(
 
   await runFfmpeg(
     [
+      // The filters are light now; one thread for them leaves the cores to the other scenes.
+      "-filter_complex_threads", "1",
       "-i", bgPath,
       "-i", overlayPath,
       ...subtitlePaths.flatMap((file) => ["-i", file]),
@@ -232,6 +285,7 @@ async function renderClip(
       "-profile:v", "high",
       "-pix_fmt", "yuv420p",
       "-g", String(FPS * 2),
+      "-threads", String(threads),
       "-an",
       clipPath,
     ],
@@ -261,109 +315,163 @@ export type VideoFiles = {
   durationSeconds: number;
 };
 
-/** Draws, encodes and joins both videos into `dir`. */
+/**
+ * Records the voice and makes both videos in `dir`. Each scene is drawn and
+ * encoded as soon as its voice is ready, several scenes at a time, while the
+ * voice for later scenes is still being recorded.
+ */
 export async function makeVideos(
   script: VideoScript,
   photos: Map<number, Photo>,
-  speech: Buffer[],
-  captions: Caption[][],
+  voice: TtsVoice,
   burnSubtitles: boolean,
   ctx: RenderContext,
   dir: string
 ): Promise<VideoFiles> {
-  const { signal } = ctx;
   const scenes = script.scenes;
-  const timings = scenes.map((_, i) => sceneTiming(speech[i] || Buffer.alloc(0), i, scenes.length));
-  const totalFrames = timings.reduce((sum, t) => sum + t.frames, 0);
+  const count = scenes.length;
+  const { slots, threads } = encodePlan();
+  const limits = { speech: createLimiter(VOICE_REQUESTS), timing: createLimiter(VOICE_REQUESTS) };
+  const encode = createLimiter(slots);
 
-  // Caption times within each scene's clip (the voice starts after the lead-in pause).
-  const sceneCaptions = scenes.map((_, i) =>
-    (captions[i] || []).map((c) => ({
-      text: c.text,
-      start: timings[i].leadSeconds + c.start,
-      end: Math.min(timings[i].leadSeconds + c.end, timings[i].frames / FPS - 0.05),
-    }))
+  // The first failure, or a cancel from the worker, stops all the other work.
+  const stopper = new AbortController();
+  const signal = stopper.signal;
+  const forwardCancel = () => stopper.abort(ctx.signal.reason);
+  if (ctx.signal.aborted) forwardCancel();
+  else ctx.signal.addEventListener("abort", forwardCancel, { once: true });
+  const failed: { happened: boolean; error?: unknown } = { happened: false };
+  const guard = <T,>(work: Promise<T>): Promise<T> =>
+    work.catch((err) => {
+      if (!failed.happened) Object.assign(failed, { happened: true, error: err });
+      stopper.abort(err);
+      throw err;
+    });
+
+  const first: { thumbnail: Buffer | null } = { thumbnail: null };
+  let scenesDone = 0;
+  const progress = () => `Recording the voice and making the scenes (${scenesDone} of ${count} done)`;
+  await ctx.progress(progress());
+
+  // Every promise below is awaited further down, so none can reject unhandled.
+  const voiced = scenes.map((scene, i) => guard(voiceScene(scene, i, count, voice, limits, ctx, signal)));
+
+  // Both clips of a scene, started as soon as its voice is ready.
+  const clips = scenes.map((scene, i) =>
+    guard(
+      voiced[i].then(async ({ timing, captions }) => {
+        const photo = scene.image >= 0 ? photos.get(scene.image) || null : null;
+        // Waits for both clips even when one fails (the failure stops the other
+        // at once), so no work is left running once this function has returned.
+        const made = await Promise.allSettled(
+          FORMAT_ORDER.map((format) =>
+            guard(
+              encode(async () => {
+                signal.throwIfAborted();
+                const art = await drawScene(scene, photo, script.video_title, format, { subtitles: burnSubtitles });
+                if (format === "landscape" && i === 0) first.thumbnail = await makeThumbnail(art);
+                const subs: { image: SubtitleImage; start: number; end: number }[] = [];
+                if (burnSubtitles) {
+                  for (const c of captions) {
+                    const image = await drawSubtitle(c.text, format);
+                    if (image && c.end > c.start) subs.push({ image, start: c.start, end: c.end });
+                  }
+                }
+                signal.throwIfAborted();
+                return renderClip(art, scene, i, count, timing.frames, format, dir, signal, subs, threads);
+              })
+            )
+          )
+        );
+        const failedClip = made.find((m): m is PromiseRejectedResult => m.status === "rejected");
+        if (failedClip) throw failedClip.reason;
+        const [landscape, portrait] = made.map((m) => (m as PromiseFulfilledResult<string>).value);
+        scenesDone++;
+        await ctx.progress(progress());
+        return { landscape, portrait };
+      })
+    )
   );
+
+  // Narration: one track, levelled to a standard loudness, shared by both videos.
+  // Mixed once every scene's voice is in, while the scenes are still encoding.
+  const narration = guard(
+    Promise.all(voiced).then(async (all) => {
+      const pcmPath = path.join(dir, "narration.pcm");
+      const audioPath = path.join(dir, "narration.m4a");
+      await fs.promises.writeFile(
+        pcmPath,
+        buildNarration(
+          all.map((v) => v.speech),
+          all.map((v) => v.timing)
+        )
+      );
+      await runFfmpeg(
+        [
+          "-f", "s16le", "-ar", String(PCM_SAMPLE_RATE), "-ac", "1", "-i", pcmPath,
+          "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000",
+          "-ac", "2",
+          "-c:a", "aac",
+          "-b:a", "160k",
+          audioPath,
+        ],
+        { signal }
+      );
+      return audioPath;
+    })
+  );
+
+  await Promise.allSettled([...clips, narration]);
+  ctx.signal.removeEventListener("abort", forwardCancel);
+  if (failed.happened) throw failed.error;
+  const all = await Promise.all(voiced);
+  const sceneClips = await Promise.all(clips);
+  const audioPath = await narration;
 
   // Subtitle file for the whole video.
   const srtPath = path.join(dir, "subtitles.srt");
   let offset = 0;
   const allCaptions: Caption[] = [];
-  scenes.forEach((_, i) => {
-    for (const c of sceneCaptions[i]) allCaptions.push({ text: c.text, start: offset + c.start, end: offset + c.end });
-    offset += timings[i].frames / FPS;
-  });
+  for (const { timing, captions } of all) {
+    for (const c of captions) allCaptions.push({ text: c.text, start: offset + c.start, end: offset + c.end });
+    offset += timing.frames / FPS;
+  }
   await fs.promises.writeFile(srtPath, toSrt(allCaptions), "utf8");
 
-  // Narration: one track, levelled to a standard loudness, shared by both videos.
-  await ctx.progress("Mixing the voiceover");
-  const pcmPath = path.join(dir, "narration.pcm");
-  const audioPath = path.join(dir, "narration.m4a");
-  await fs.promises.writeFile(pcmPath, buildNarration(speech, timings));
-  await runFfmpeg(
-    [
-      "-f", "s16le", "-ar", String(PCM_SAMPLE_RATE), "-ac", "1", "-i", pcmPath,
-      "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000",
-      "-ac", "2",
-      "-c:a", "aac",
-      "-b:a", "160k",
-      audioPath,
-    ],
-    { signal }
+  await ctx.progress("Joining the videos");
+  const [landscape, portrait] = await Promise.all(
+    FORMAT_ORDER.map(async (format) => {
+      const listPath = path.join(dir, `${format}-list.txt`);
+      await fs.promises.writeFile(listPath, sceneClips.map((c) => `file '${path.basename(c[format])}'`).join("\n"));
+      const outPath = path.join(dir, `video-${format}.mp4`);
+      await runFfmpeg(
+        [
+          "-f", "concat", "-safe", "0", "-i", listPath,
+          "-i", audioPath,
+          "-map", "0:v:0",
+          "-map", "1:a:0",
+          "-c", "copy",
+          "-movflags", "+faststart",
+          outPath,
+        ],
+        { signal: ctx.signal }
+      );
+      return outPath;
+    })
+  );
+  await Promise.all(
+    sceneClips.flatMap((c) => [c.landscape, c.portrait]).map((clip) => fs.promises.rm(clip, { force: true }))
   );
 
-  const outputs: Partial<Record<VideoFormat, string>> = {};
-  let thumbnail: Buffer | null = null;
-
-  for (const format of ["landscape", "portrait"] as VideoFormat[]) {
-    const label = FORMATS[format].label;
-    const clips: string[] = [];
-    for (let i = 0; i < scenes.length; i++) {
-      signal.throwIfAborted();
-      await ctx.progress(`Making the ${label} video: scene ${i + 1} of ${scenes.length}`);
-      const scene = scenes[i];
-      const photo = scene.image >= 0 ? photos.get(scene.image) || null : null;
-      const art = await drawScene(scene, photo, script.video_title, format, { subtitles: burnSubtitles });
-      if (format === "landscape" && i === 0) thumbnail = await makeThumbnail(art);
-      const subs: { image: SubtitleImage; start: number; end: number }[] = [];
-      if (burnSubtitles) {
-        for (const c of sceneCaptions[i]) {
-          const image = await drawSubtitle(c.text, format);
-          if (image && c.end > c.start) subs.push({ image, start: c.start, end: c.end });
-        }
-      }
-      clips.push(await renderClip(art, scene, i, scenes.length, timings[i].frames, format, dir, signal, subs));
-    }
-
-    await ctx.progress(`Joining the ${label} video`);
-    const listPath = path.join(dir, `${format}-list.txt`);
-    await fs.promises.writeFile(listPath, clips.map((clip) => `file '${path.basename(clip)}'`).join("\n"));
-    const outPath = path.join(dir, `video-${format}.mp4`);
-    await runFfmpeg(
-      [
-        "-f", "concat", "-safe", "0", "-i", listPath,
-        "-i", audioPath,
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        "-c", "copy",
-        "-movflags", "+faststart",
-        outPath,
-      ],
-      { signal }
-    );
-    await Promise.all(clips.map((clip) => fs.promises.rm(clip, { force: true })));
-    outputs[format] = outPath;
-  }
-
   const thumbnailPath = path.join(dir, "thumbnail.jpg");
-  await fs.promises.writeFile(thumbnailPath, thumbnail || Buffer.alloc(0));
+  await fs.promises.writeFile(thumbnailPath, first.thumbnail || Buffer.alloc(0));
 
   return {
-    landscape: outputs.landscape!,
-    portrait: outputs.portrait!,
+    landscape,
+    portrait,
     thumbnail: thumbnailPath,
     subtitles: srtPath,
-    durationSeconds: totalFrames / FPS,
+    durationSeconds: all.reduce((sum, v) => sum + v.timing.frames, 0) / FPS,
   };
 }
 
@@ -439,10 +547,8 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
     const photos = await loadPhotos(script, article.images);
     ctx.signal.throwIfAborted();
 
-    const speech = await recordVoiceover(script, voice, ctx);
-    const captions = await timeCaptions(script, speech, ctx);
     const burnSubtitles = job.subtitles == null ? true : Boolean(Number(job.subtitles));
-    const files = await makeVideos(script, photos, speech, captions, burnSubtitles, ctx, dir);
+    const files = await makeVideos(script, photos, voice, burnSubtitles, ctx, dir);
 
     await ctx.progress("Uploading the videos");
     const now = new Date();
@@ -458,12 +564,17 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
       scriptHash: hash,
     };
     try {
-      await uploadFile(files.landscape, result.landscapeKey, "video/mp4", `${slug}-16x9.mp4`);
+      // All four at once; wait for every upload to end before deciding, so a
+      // failure never leaves a late upload behind in S3.
+      const uploads = await Promise.allSettled([
+        uploadFile(files.landscape, result.landscapeKey, "video/mp4", `${slug}-16x9.mp4`),
+        uploadFile(files.portrait, result.portraitKey, "video/mp4", `${slug}-9x16.mp4`),
+        uploadFile(files.thumbnail, result.thumbnailKey, "image/jpeg", `${slug}-thumbnail.jpg`),
+        uploadFile(files.subtitles, result.subtitlesKey, "application/x-subrip", `${slug}-subtitles.srt`),
+      ]);
+      const failedUpload = uploads.find((u): u is PromiseRejectedResult => u.status === "rejected");
+      if (failedUpload) throw failedUpload.reason;
       ctx.signal.throwIfAborted();
-      await uploadFile(files.portrait, result.portraitKey, "video/mp4", `${slug}-9x16.mp4`);
-      ctx.signal.throwIfAborted();
-      await uploadFile(files.thumbnail, result.thumbnailKey, "image/jpeg", `${slug}-thumbnail.jpg`);
-      await uploadFile(files.subtitles, result.subtitlesKey, "application/x-subrip", `${slug}-subtitles.srt`);
     } catch (err) {
       await deleteOutputs([result.landscapeKey, result.portraitKey, result.thumbnailKey, result.subtitlesKey]);
       throw err;

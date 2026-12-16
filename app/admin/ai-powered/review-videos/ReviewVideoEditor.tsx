@@ -15,6 +15,7 @@ import {
   SCENE_TYPE_LABELS,
   TTS_USD_PER_MINUTE,
   TTS_VOICES,
+  TYPICAL_MINUTES,
   WORDS_PER_MINUTE,
   countWords,
   isLengthPreset,
@@ -42,6 +43,8 @@ type VideoData = {
     cost_usd: number;
     usage: { input_tokens: number; output_tokens: number; web_searches: number };
     running: boolean;
+    /** A one-click video: the render starts by itself once the script is written. */
+    renders_when_scripted?: boolean;
     created_at: string;
     updated_at: string;
     render_available: boolean;
@@ -60,6 +63,7 @@ type VideoData = {
     outputs_current: boolean;
     voice_cost_usd: number;
     seconds_since_update: number;
+    worker_problem?: string | null;
   };
   article: { id: number; title: string; url: string; images: ArticleImage[] } | null;
   versions: { id: number; status: string; length_preset: string; created_at: string }[];
@@ -249,7 +253,8 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
   const facts = data?.video.research?.facts || [];
   const factById = useMemo(() => new Map(facts.map((f) => [f.id, f])), [facts]);
   const preset = isLengthPreset(data?.video.length_preset) ? data!.video.length_preset : "standard";
-  const target = LENGTH_PRESETS[preset as keyof typeof LENGTH_PRESETS];
+  const lengthKey = preset as keyof typeof LENGTH_PRESETS;
+  const target = LENGTH_PRESETS[lengthKey];
 
   const totalWords = useMemo(
     () => (draft ? draft.scenes.reduce((sum, s) => sum + countWords(s.narration), 0) : 0),
@@ -366,12 +371,15 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             <Spinner animation="border" />
             <div>
               <div className="fw-semibold">
+                {video.renders_when_scripted && (video.status === "researching" ? "Step 1 of 3: " : "Step 2 of 3: ")}
                 {video.status === "researching"
                   ? "Claude is checking the article and researching anything missing..."
                   : "Claude is writing the script..."}
               </div>
               <div className="text-muted small">
-                This usually takes 1–4 minutes. You can leave this page and come back.
+                {video.renders_when_scripted
+                  ? `Then the videos are made automatically. The whole video usually takes ${TYPICAL_MINUTES.oneClick[lengthKey]} minutes. You can leave this page and come back.`
+                  : `This usually takes ${TYPICAL_MINUTES.claudeStep} minutes. You can leave this page and come back.`}
               </div>
             </div>
           </Card.Body>
@@ -385,20 +393,25 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             <Spinner animation="border" />
             <div className="flex-grow-1">
               <div className="fw-semibold">
+                {!video.outputs && "Step 3 of 3: "}
                 {video.status === "render_queued"
-                  ? "Waiting for the video worker to start..."
+                  ? "Starting the video worker..."
                   : "Making the videos..."}
               </div>
               <div className="text-muted small">
                 {video.render_progress || ""}
                 {video.status === "rendering" &&
-                  " · This usually takes 5–15 minutes. You can leave this page and come back."}
+                  ` · This usually takes ${TYPICAL_MINUTES.render[lengthKey]} minutes. You can leave this page and come back.`}
               </div>
-              {video.status === "render_queued" && video.seconds_since_update > 90 && (
+              {video.status === "render_queued" && video.worker_problem && (
+                <Alert variant="danger" className="py-2 mt-2 mb-0 small" style={{ whiteSpace: "pre-wrap" }}>
+                  {video.worker_problem}
+                </Alert>
+              )}
+              {video.status === "render_queued" && !video.worker_problem && video.seconds_since_update > 150 && (
                 <Alert variant="warning" className="py-2 mt-2 mb-0 small">
-                  The video worker hasn&apos;t picked this up yet, so it may not be running. On the
-                  server, start it from the project folder with <code>npm run video-worker</code> (or
-                  check it with <code>pm2 status</code>).
+                  This is taking longer than usual. While this page is open, the website tries to
+                  start the video worker again every minute.
                 </Alert>
               )}
             </div>
@@ -961,7 +974,7 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
           </p>
           <p className="mb-2 small text-muted">
             About {formatDuration(secondsFor(totalWords) + (draft?.scenes.length || 0))} long. Rendering
-            usually takes 5–15 minutes and you can leave this page. Voice and subtitle timing cost about $
+            usually takes {TYPICAL_MINUTES.render[lengthKey]} minutes and you can leave this page. Voice and subtitle timing cost about $
             {Math.max(0.01, ((secondsFor(totalWords) / 60) * TTS_USD_PER_MINUTE)).toFixed(2)}.
             {video.outputs && " The new videos replace the current ones."}
           </p>

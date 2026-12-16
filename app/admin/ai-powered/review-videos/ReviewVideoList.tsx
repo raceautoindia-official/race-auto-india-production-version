@@ -9,7 +9,7 @@ import { useRouter } from "next/navigation";
 import { Badge, Button, Form, InputGroup, Modal } from "react-bootstrap";
 import { toast } from "react-toastify";
 import { formatDate } from "@/components/Time";
-import { LENGTH_PRESETS, type LengthPreset } from "@/lib/reviewVideo/types";
+import { LENGTH_PRESETS, TYPICAL_MINUTES, type LengthPreset } from "@/lib/reviewVideo/types";
 import { StatusBadge } from "./StatusBadge";
 
 type Row = {
@@ -80,8 +80,9 @@ export default function ReviewVideoList() {
     <div className="my-3">
       <h4>Review Videos</h4>
       <p className="text-muted">
-        Articles marked as reviews. Start a video to have Claude research any missing
-        facts and write a scene-by-scene script for you to check and edit. Mark
+        Articles marked as reviews. Click Create video and the finished videos are made for
+        you: Claude researches anything missing and writes the script, then the 16:9 and 9:16
+        MP4s are rendered. You can edit the script and render again afterwards. Mark
         articles as reviews with the Review tick box on the article form, or from{" "}
         <Link href="/admin/article/reviews">Articles › Find Reviews</Link>.
       </p>
@@ -235,10 +236,11 @@ export default function ReviewVideoList() {
             />
           ))}
           <p className="text-muted small mt-3 mb-0">
-            Claude checks the article, searches the web only if something is missing,
-            and writes the script. This usually takes 1–4 minutes and costs well under
-            $1. You can approve the web facts and edit the script before anything is
-            rendered.
+            Claude checks the article (searching the web only if something is missing) and
+            writes the script, then the 16:9 and 9:16 videos are made, with no more clicks.
+            This usually takes {TYPICAL_MINUTES.oneClick[preset]} minutes in total and costs well under $1. You
+            can leave the page and come back. Afterwards you can edit the script, change the
+            voice and render again.
           </p>
         </Modal.Body>
         <Modal.Footer>
@@ -246,7 +248,7 @@ export default function ReviewVideoList() {
             Cancel
           </Button>
           <Button variant="success" disabled={starting} onClick={startVideo}>
-            {starting ? "Starting..." : "Start"}
+            {starting ? "Starting..." : "Create video"}
           </Button>
         </Modal.Footer>
       </Modal>

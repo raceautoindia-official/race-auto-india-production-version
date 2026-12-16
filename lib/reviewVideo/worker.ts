@@ -1,15 +1,24 @@
 import os from "os";
 import sharp from "sharp";
+import type { PoolConnection } from "mysql2/promise";
 import db from "@/lib/db";
+import { WORKER_LOCK } from "./autostart";
 import { ffmpegPath } from "./ffmpeg";
 import { deleteOutputs, renderReviewVideo, type RenderContext, type RenderJob } from "./render";
 
 // The review-video worker: renders queued videos one at a time, outside the
-// website process. Start it with `npm run video-worker` (see
-// workers/review-video-worker.ts). Run exactly one copy.
+// website process. The website starts it when a video is queued (see
+// autostart.ts); it can also be kept running with PM2 (see
+// workers/review-video-worker.ts). A MySQL lock lets only one copy render.
 
 const POLL_MS = 5000;
 const HEARTBEAT_MS = 30000;
+/** Started by the website (autostart.ts) rather than kept running with PM2. */
+const STARTED_BY_WEBSITE = process.env.REVIEW_VIDEO_WORKER_AUTO === "1";
+/** A worker started by the website stops after this long with nothing to render. */
+const IDLE_EXIT_MS = 2 * 60 * 1000;
+/** How often an idle worker looks for renders whose worker died. */
+const SWEEP_MS = 60 * 1000;
 
 function log(...args: unknown[]) {
   console.log(new Date().toISOString(), ...args);
@@ -53,15 +62,116 @@ async function currentStatus(videoId: number): Promise<string | null> {
   return rows?.[0]?.status ?? null;
 }
 
-/** Any render left "rendering" when the worker starts was cut off by a crash or restart. */
+/**
+ * Fails renders cut off by a crash or restart. A live worker touches its row
+ * every 30 seconds, so only rows left untouched for 2 minutes count.
+ */
 async function failInterruptedRenders() {
   const [result]: any = await db.execute(
     `UPDATE review_videos
      SET status = 'failed', failed_step = 'render', render_progress = NULL,
          error_message = 'The render was interrupted because the video worker stopped. Render again.'
-     WHERE status = 'rendering'`
+     WHERE status = 'rendering' AND updated_at < (NOW() - INTERVAL 2 MINUTE)`
   );
   if (result.affectedRows) log(`Marked ${result.affectedRows} interrupted render(s) as failed.`);
+}
+
+async function hasQueuedJob(): Promise<boolean> {
+  const [rows]: any = await db.execute(
+    `SELECT id FROM review_videos WHERE status = 'render_queued' LIMIT 1`
+  );
+  return rows?.length > 0;
+}
+
+/**
+ * The worker lock (WORKER_LOCK), held on its own database connection for as
+ * long as this worker runs. MySQL frees it when the connection closes, so a
+ * crashed worker never leaves it taken.
+ */
+class WorkerLock {
+  private conn: PoolConnection | null = null;
+
+  get held(): boolean {
+    return this.conn !== null;
+  }
+
+  /** Takes the lock if no other worker has it. */
+  async take(): Promise<boolean> {
+    if (this.conn) return true;
+    const conn = await db.getConnection();
+    try {
+      const [rows]: any = await conn.query(`SELECT GET_LOCK(?, 0) AS got`, [WORKER_LOCK]);
+      if (Number(rows?.[0]?.got) === 1) {
+        this.conn = conn;
+        return true;
+      }
+      conn.release();
+      return false;
+    } catch (err) {
+      conn.destroy();
+      throw err;
+    }
+  }
+
+  /** Keeps the lock's connection alive; notes it if the lock was lost with the connection. */
+  async keepAlive(): Promise<void> {
+    const conn = this.conn;
+    if (!conn) return;
+    try {
+      const [rows]: any = await conn.query(`SELECT IS_USED_LOCK(?) = CONNECTION_ID() AS mine`, [
+        WORKER_LOCK,
+      ]);
+      if (Number(rows?.[0]?.mine) === 1) return;
+    } catch {
+      // The connection dropped, and the lock with it.
+    }
+    if (this.conn !== conn) return;
+    this.conn = null;
+    conn.destroy();
+    log("Lost the worker lock (the database connection dropped).");
+  }
+
+  async release(): Promise<void> {
+    const conn = this.conn;
+    if (!conn) return;
+    this.conn = null;
+    try {
+      await conn.query(`SELECT RELEASE_LOCK(?)`, [WORKER_LOCK]);
+    } catch {
+      // Closing the connection frees it anyway.
+    }
+    conn.destroy();
+  }
+}
+
+/**
+ * Takes the worker lock. A worker started by the website gives up if another
+ * worker has it; one kept running with PM2 waits and takes over when the other
+ * stops. Returns false if this worker should stop.
+ */
+async function takeLock(lock: WorkerLock, isStopping: () => boolean): Promise<boolean> {
+  let waiting = false;
+  while (!isStopping()) {
+    try {
+      if (await lock.take()) {
+        if (waiting) log("The other video worker stopped; this one takes over.");
+        return true;
+      }
+      if (STARTED_BY_WEBSITE) {
+        log("Another video worker is already running, so this one is not needed.");
+        return false;
+      }
+      if (!waiting) log("Another video worker is running. This one will take over when it stops.");
+      waiting = true;
+    } catch (err: any) {
+      if (STARTED_BY_WEBSITE) throw err;
+      log(`Database not ready (${err?.code || err?.message}). Retrying in 60 s.`);
+      await sleep(60000);
+      continue;
+    }
+    await sleep(POLL_MS * 3);
+  }
+  return false;
 }
 
 /** Takes the oldest queued video, if any. Safe if two workers race (only one wins the UPDATE). */
@@ -222,49 +332,80 @@ export async function runWorker(): Promise<void> {
   };
   process.on("SIGINT", () => stop("SIGINT"));
   process.on("SIGTERM", () => stop("SIGTERM"));
+  const isStopping = () => stopping;
 
-  log(`Review video worker started. FFmpeg: ${ffmpegPath()}`);
+  log(`Review video worker started${STARTED_BY_WEBSITE ? " by the website" : ""}. FFmpeg: ${ffmpegPath()}`);
   if (!process.env.OPENAI_API_KEY) log("Warning: OPENAI_API_KEY is not set; renders will fail.");
 
-  // Wait for the database (and migration 008) before taking jobs.
-  while (!stopping) {
-    try {
-      await failInterruptedRenders();
-      break;
-    } catch (err: any) {
-      log(
-        err?.code === "ER_BAD_FIELD_ERROR" || err?.code === "ER_NO_SUCH_TABLE"
-          ? "The review_videos table is missing columns. Run db/migrations/007 and 008. Retrying in 60 s."
-          : `Database not ready (${err?.code || err?.message}). Retrying in 60 s.`
-      );
-      await sleep(60000);
-    }
-  }
+  const lock = new WorkerLock();
+  // Keeps the lock's connection alive, also during long renders.
+  const keepAlive = setInterval(() => void lock.keepAlive(), HEARTBEAT_MS);
+  try {
+    if (!(await takeLock(lock, isStopping))) return;
 
-  while (!stopping) {
-    let job: JobRow | null = null;
-    try {
-      job = await claimNextJob();
-    } catch (err: any) {
-      log("Could not check the render queue:", err?.code || err?.message || err);
-      await sleep(30000);
-      continue;
+    // Wait for the database (and migration 008) before taking jobs.
+    while (!stopping) {
+      try {
+        await failInterruptedRenders();
+        break;
+      } catch (err: any) {
+        const problem =
+          err?.code === "ER_BAD_FIELD_ERROR" || err?.code === "ER_NO_SUCH_TABLE"
+            ? "The review_videos table is missing columns. Run db/migrations/007 and 008."
+            : `Database not ready (${err?.code || err?.message}).`;
+        if (STARTED_BY_WEBSITE) throw new Error(problem);
+        log(`${problem} Retrying in 60 s.`);
+        await sleep(60000);
+      }
     }
-    if (!job) {
-      await sleep(POLL_MS);
-      continue;
-    }
-    current = new AbortController();
-    try {
-      await processJob(job, current, () => stopping);
-    } catch (err) {
-      // Usually a lost database connection while recording the result.
-      log(`Could not finish handling video #${job.id}:`, err);
-      await sleep(POLL_MS);
-    }
-    current = null;
-  }
 
-  await db.end().catch(() => {});
-  log("Review video worker stopped.");
+    let idleSince = Date.now();
+    let lastSweep = Date.now();
+    while (!stopping) {
+      if (!lock.held && !(await takeLock(lock, isStopping))) break;
+      let job: JobRow | null = null;
+      try {
+        job = await claimNextJob();
+        if (!job && Date.now() - lastSweep >= SWEEP_MS) {
+          lastSweep = Date.now();
+          await failInterruptedRenders();
+        }
+      } catch (err: any) {
+        if (STARTED_BY_WEBSITE) throw err;
+        log("Could not check the render queue:", err?.code || err?.message || err);
+        await sleep(30000);
+        continue;
+      }
+      if (!job) {
+        if (STARTED_BY_WEBSITE && Date.now() - idleSince >= IDLE_EXIT_MS) {
+          // Let go of the lock before a last look at the queue: a video queued
+          // after that finds the lock free, so the website starts a new worker.
+          await lock.release();
+          if (!(await hasQueuedJob())) {
+            log("Nothing left to render. Stopping until the next video is queued.");
+            break;
+          }
+          idleSince = Date.now();
+          continue; // takes the lock again at the top, unless another worker has it now
+        }
+        await sleep(POLL_MS);
+        continue;
+      }
+      current = new AbortController();
+      try {
+        await processJob(job, current, isStopping);
+      } catch (err) {
+        // Usually a lost database connection while recording the result.
+        log(`Could not finish handling video #${job.id}:`, err);
+        await sleep(POLL_MS);
+      }
+      current = null;
+      idleSince = Date.now();
+    }
+  } finally {
+    clearInterval(keepAlive);
+    await lock.release();
+    await db.end().catch(() => {});
+    log("Review video worker stopped.");
+  }
 }

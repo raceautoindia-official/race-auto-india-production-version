@@ -15,6 +15,23 @@ export const LENGTH_PRESETS: Record<
 
 export const WORDS_PER_MINUTE = 150;
 
+/**
+ * Typical waits shown on the review-video pages, in minutes. Rendering takes
+ * longer for longer videos and depends on the server's CPU cores.
+ */
+export const TYPICAL_MINUTES: {
+  /** One Claude step: the research or the script. */
+  claudeStep: string;
+  /** Rendering both videos. */
+  render: Record<LengthPreset, string>;
+  /** From Create video to the finished MP4s. */
+  oneClick: Record<LengthPreset, string>;
+} = {
+  claudeStep: "1–4",
+  render: { short: "1–3", standard: "2–6", long: "5–12" },
+  oneClick: { short: "2–7", standard: "4–10", long: "7–16" },
+};
+
 export function isLengthPreset(value: unknown): value is LengthPreset {
   return value === "short" || value === "standard" || value === "long";
 }

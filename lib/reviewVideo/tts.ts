@@ -50,26 +50,30 @@ function ttsError(err: any): Error {
   return new Error(`OpenAI text-to-speech failed${status ? ` (${status})` : ""}: ${err?.message || err}`);
 }
 
-async function speak(text: string, voice: TtsVoice, format: "pcm" | "mp3"): Promise<Buffer> {
+async function speak(text: string, voice: TtsVoice, format: "pcm" | "mp3", signal?: AbortSignal): Promise<Buffer> {
   try {
-    const res = await getOpenAI().audio.speech.create({
-      model: TTS_MODEL,
-      voice,
-      input: text.slice(0, 4000),
-      instructions: VOICE_INSTRUCTIONS,
-      response_format: format,
-    });
+    const res = await getOpenAI().audio.speech.create(
+      {
+        model: TTS_MODEL,
+        voice,
+        input: text.slice(0, 4000),
+        instructions: VOICE_INSTRUCTIONS,
+        response_format: format,
+      },
+      { signal }
+    );
     return Buffer.from(await res.arrayBuffer());
   } catch (err) {
+    if (signal?.aborted) throw err; // stopped on purpose, not an OpenAI problem
     throw ttsError(err);
   }
 }
 
 /** Speaks the text and returns raw PCM audio (see PCM_SAMPLE_RATE). */
-export async function speakPcm(text: string, voice: TtsVoice): Promise<Buffer> {
+export async function speakPcm(text: string, voice: TtsVoice, signal?: AbortSignal): Promise<Buffer> {
   const input = cleanForSpeech(text);
   if (!input) return Buffer.alloc(0);
-  const audio = await speak(input, voice, "pcm");
+  const audio = await speak(input, voice, "pcm", signal);
   // Keep whole 16-bit samples only.
   return audio.length % 2 === 0 ? audio : audio.subarray(0, audio.length - 1);
 }
@@ -110,19 +114,23 @@ export type TimedWord = { word: string; start: number; end: number };
  * timestamps), so subtitles can follow the voice. The script text is passed as
  * a hint for spelling.
  */
-export async function transcribeWords(pcm: Buffer, scriptText: string): Promise<TimedWord[]> {
+export async function transcribeWords(pcm: Buffer, scriptText: string, signal?: AbortSignal): Promise<TimedWord[]> {
   if (pcm.length === 0) return [];
   try {
-    const result = await getOpenAI().audio.transcriptions.create({
-      file: await toFile(pcmToWav(pcm), "narration.wav", { type: "audio/wav" }),
-      model: "whisper-1",
-      language: "en",
-      response_format: "verbose_json",
-      timestamp_granularities: ["word"],
-      prompt: cleanForSpeech(scriptText).slice(0, 800),
-    });
+    const result = await getOpenAI().audio.transcriptions.create(
+      {
+        file: await toFile(pcmToWav(pcm), "narration.wav", { type: "audio/wav" }),
+        model: "whisper-1",
+        language: "en",
+        response_format: "verbose_json",
+        timestamp_granularities: ["word"],
+        prompt: cleanForSpeech(scriptText).slice(0, 800),
+      },
+      { signal }
+    );
     return (result.words || []).map((w) => ({ word: w.word, start: w.start, end: w.end }));
   } catch (err) {
+    if (signal?.aborted) throw err;
     throw ttsError(err);
   }
 }

@@ -1,9 +1,10 @@
 import db from "@/lib/db";
 import { loadArticleForVideo } from "./article";
+import { ensureVideoWorker } from "./autostart";
 import { runResearch } from "./research";
 import { runScript } from "./script";
 import { friendlyError, usageFromError, type UsageTotals } from "./claude";
-import { isLengthPreset, type ResearchResult } from "./types";
+import { DEFAULT_VOICE, isLengthPreset, type ResearchResult } from "./types";
 
 /**
  * Background steps for review videos.
@@ -12,13 +13,19 @@ import { isLengthPreset, type ResearchResult } from "./types";
  * sent (the site runs as a long-lived Node server). Progress lives in the
  * review_videos row, which the editor page polls. If the server restarts mid-step,
  * markIfInterrupted() turns the stuck row into a retryable failure.
+ *
+ * A video made with "Create video" runs straight through: research, script,
+ * then it is queued for rendering, with no stops. Web facts are always used as
+ * found; the editor sees each one and its source next to the script.
  */
 
 type Step = "research" | "script";
 
 // Shared across route bundles in the same process.
-const g = globalThis as unknown as { __reviewVideoJobs?: Set<number> };
+const g = globalThis as unknown as { __reviewVideoJobs?: Set<number>; __reviewVideoThenRender?: Set<number> };
 const running: Set<number> = g.__reviewVideoJobs ?? (g.__reviewVideoJobs = new Set<number>());
+/** Videos whose running job goes on to render once the script is written. */
+const thenRender: Set<number> = g.__reviewVideoThenRender ?? (g.__reviewVideoThenRender = new Set<number>());
 
 const STALE_MINUTES = 20;
 const RENDER_STALE_MINUTES = 5;
@@ -27,17 +34,25 @@ export function isJobRunning(videoId: number): boolean {
   return running.has(videoId);
 }
 
-export function startResearchJob(videoId: number) {
-  launch(videoId, "research");
+/** True while a one-click job runs for this video (it renders after the script). */
+export function rendersWhenScripted(videoId: number): boolean {
+  return thenRender.has(videoId);
 }
 
-export function startScriptJob(videoId: number) {
-  launch(videoId, "script");
+/** Researches, writes the script and, with render: true, queues the render too. */
+export function startResearchJob(videoId: number, options: { render?: boolean } = {}) {
+  launch(videoId, "research", options.render === true);
 }
 
-function launch(videoId: number, firstStep: Step) {
+/** Writes the script and, with render: true, queues the render too. */
+export function startScriptJob(videoId: number, options: { render?: boolean } = {}) {
+  launch(videoId, "script", options.render === true);
+}
+
+function launch(videoId: number, firstStep: Step, render: boolean) {
   if (running.has(videoId)) return;
   running.add(videoId);
+  if (render) thenRender.add(videoId);
   const ctx = { step: firstStep };
   const work = firstStep === "research" ? researchStep(videoId, ctx) : scriptStep(videoId, ctx);
   work
@@ -54,7 +69,10 @@ function launch(videoId: number, firstStep: Step) {
         console.error(`Review video ${videoId}: could not record failure:`, dbErr);
       }
     })
-    .finally(() => running.delete(videoId));
+    .finally(() => {
+      running.delete(videoId);
+      thenRender.delete(videoId);
+    });
 }
 
 async function loadRow(videoId: number) {
@@ -96,18 +114,8 @@ async function researchStep(videoId: number, ctx: { step: Step }) {
   const { result, usage } = await runResearch(article, preset);
   await recordUsage(videoId, usage);
 
-  if (result.facts.length > 0) {
-    // Wait for an editor to approve the web facts.
-    await db.execute(
-      `UPDATE review_videos
-       SET research_json = ?, status = 'facts_ready', failed_step = NULL, error_message = NULL
-       WHERE id = ?`,
-      [JSON.stringify(result), videoId]
-    );
-    return;
-  }
-
-  // Nothing to approve: go straight on to the script.
+  // Straight on to the script. Web facts are used as found (all approved); the
+  // editor sees each fact and its source next to the script.
   await db.execute(
     `UPDATE review_videos
      SET research_json = ?, status = 'scripting', failed_step = NULL, error_message = NULL
@@ -134,12 +142,38 @@ async function scriptStep(videoId: number, ctx: { step: Step }) {
   );
   await recordUsage(videoId, usage);
 
+  const json = JSON.stringify(script);
+  if (thenRender.has(videoId) && (await saveScriptAndQueueRender(videoId, json))) {
+    await ensureVideoWorker();
+    return;
+  }
   await db.execute(
     `UPDATE review_videos
      SET script_json = ?, status = 'script_ready', failed_step = NULL, error_message = NULL
      WHERE id = ?`,
-    [JSON.stringify(script), videoId]
+    [json, videoId]
   );
+}
+
+/**
+ * One-click videos: saves the script and queues the render with the default
+ * voice. False if rendering isn't set up yet (migration 008 not run); the video
+ * then stops at the script.
+ */
+async function saveScriptAndQueueRender(videoId: number, json: string): Promise<boolean> {
+  try {
+    const [result]: any = await db.execute(
+      `UPDATE review_videos
+       SET script_json = ?, status = 'render_queued', voice = COALESCE(voice, ?),
+           render_progress = 'Starting the video worker', failed_step = NULL, error_message = NULL
+       WHERE id = ?`,
+      [json, DEFAULT_VOICE, videoId]
+    );
+    return result.affectedRows === 1;
+  } catch (err: any) {
+    if (err?.code === "ER_BAD_FIELD_ERROR") return false;
+    throw err;
+  }
 }
 
 /**
