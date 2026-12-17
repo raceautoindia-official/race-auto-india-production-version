@@ -10,14 +10,18 @@ import { toast } from "react-toastify";
 import { formatDate } from "@/components/Time";
 import {
   CARD_SECONDS,
+  DEFAULT_SPEED,
   DEFAULT_SYNC_MODE,
   DEFAULT_VOICE,
   LENGTH_PRESETS,
   MEDIA_KIND_LABELS,
   MEDIA_LIMITS,
   MEDIA_SCENE_TYPES,
+  PICTURE_SPEED_HELP,
   SCENE_TYPES,
   SCENE_TYPE_LABELS,
+  SPEEDS,
+  SPEED_LABELS,
   SYNC_MODES,
   SYNC_MODE_HELP,
   SYNC_MODE_LABELS,
@@ -25,15 +29,19 @@ import {
   TTS_VOICES,
   TYPICAL_MINUTES,
   VOICE_GENDERS,
+  VOICE_SPEED_FACTORS,
+  VOICE_SPEED_HELP,
   WORDS_PER_MINUTE,
   clampCardSeconds,
   clampSeconds,
   countWords,
   fixedSceneSeconds,
   isLengthPreset,
+  isSpeed,
   isSyncMode,
   isTtsVoice,
   mediaWordLimit,
+  sceneRange,
   voiceLabel,
   type ArticleImage,
   type ComparisonTable,
@@ -41,6 +49,7 @@ import {
   type ResearchResult,
   type ScriptScene,
   type SceneType,
+  type Speed,
   type SyncMode,
   type TtsVoice,
   type VideoScript,
@@ -63,6 +72,9 @@ type VideoData = {
     keywords?: string[];
     /** How the voice and the set seconds of scenes are kept in step. */
     sync_mode?: SyncMode;
+    /** How fast the voice reads, and how often the picture changes (the script's number of scenes). */
+    voice_speed?: Speed;
+    picture_speed?: Speed;
     failed_step: string | null;
     error_message: string | null;
     cost_usd: number;
@@ -162,8 +174,9 @@ const VOICE_GROUPS: { gender: VoiceGender; label: string }[] = [
   { gender: "neutral", label: "Neutral" },
 ];
 
-function secondsFor(words: number) {
-  return Math.round((words / WORDS_PER_MINUTE) * 60);
+/** How long the voice takes to say this many words at the chosen voice speed. */
+function secondsFor(words: number, speed: Speed = DEFAULT_SPEED) {
+  return Math.round((words / WORDS_PER_MINUTE / VOICE_SPEED_FACTORS[speed]) * 60);
 }
 
 function formatDuration(totalSeconds: number) {
@@ -185,6 +198,9 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
   const [showRender, setShowRender] = useState(false);
   const [subtitles, setSubtitles] = useState(true);
   const [sync, setSync] = useState<SyncMode>(DEFAULT_SYNC_MODE);
+  const [voiceSpeed, setVoiceSpeed] = useState<Speed>(DEFAULT_SPEED);
+  /** Picture speed for the next script (Regenerate script). */
+  const [pictureSpeed, setPictureSpeed] = useState<Speed>(DEFAULT_SPEED);
   // Voice preview: which scene is loading or playing.
   const [preview, setPreview] = useState<{ index: number; loading: boolean } | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -208,6 +224,8 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
         if (isTtsVoice(next.video.voice)) setVoice(next.video.voice);
         setSubtitles(next.video.subtitles !== false);
         if (isSyncMode(next.video.sync_mode)) setSync(next.video.sync_mode);
+        if (isSpeed(next.video.voice_speed)) setVoiceSpeed(next.video.voice_speed);
+        if (isSpeed(next.video.picture_speed)) setPictureSpeed(next.video.picture_speed);
       }
       if (canEditScript(next.video) && next.video.script && (statusChanged || !dirtyRef.current)) {
         setDraft(structuredClone(next.video.script));
@@ -293,6 +311,8 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
       );
       const url = URL.createObjectURL(res.data);
       const audio = new Audio(url);
+      // Heard at the chosen voice speed, as in the video (the browser keeps the pitch).
+      audio.playbackRate = VOICE_SPEED_FACTORS[voiceSpeed];
       audioRef.current = audio;
       audio.onended = () => {
         URL.revokeObjectURL(url);
@@ -321,7 +341,10 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
       if (!saved) return;
     }
     stopPreview();
-    const ok = await act({ action: "render", voice, subtitles, sync }, "Video queued for rendering");
+    const ok = await act(
+      { action: "render", voice, subtitles, sync, voice_speed: voiceSpeed },
+      "Video queued for rendering"
+    );
     if (ok) setShowRender(false);
   };
 
@@ -331,6 +354,8 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
   const preset = isLengthPreset(data?.video.length_preset) ? data!.video.length_preset : "standard";
   const lengthKey = preset as keyof typeof LENGTH_PRESETS;
   const target = LENGTH_PRESETS[lengthKey];
+  const savedPictureSpeed = isSpeed(data?.video.picture_speed) ? data!.video.picture_speed : DEFAULT_SPEED;
+  const sceneTarget = sceneRange(lengthKey, savedPictureSpeed);
 
   const totalWords = useMemo(
     () => (draft ? draft.scenes.reduce((sum, s) => sum + countWords(s.narration), 0) : 0),
@@ -347,11 +372,11 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             (sum, s) =>
               sum +
               ((sync === "voice" && s.narration.trim() ? null : fixedSceneSeconds(s)) ??
-                secondsFor(countWords(s.narration))),
+                secondsFor(countWords(s.narration), voiceSpeed)),
             0
           )
         : 0,
-    [draft, sync]
+    [draft, sync, voiceSpeed]
   );
   // The sync setting only matters for scenes with set seconds.
   const hasSetSeconds = !!draft?.scenes.some((s) => fixedSceneSeconds(s) !== null);
@@ -755,7 +780,9 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                       <strong>{formatDuration(totalSeconds)}</strong>
                     </div>
                     <div className="small text-muted mb-2">
-                      Target for {target.label}: {target.minWords}–{target.maxWords} words.
+                      Target for {target.label}: {target.minWords}–{target.maxWords} words in{" "}
+                      {sceneTarget.minScenes}–{sceneTarget.maxScenes} scenes
+                      {savedPictureSpeed !== DEFAULT_SPEED && ` (${SPEED_LABELS[savedPictureSpeed].toLowerCase()} picture speed)`}.
                       {totalWords < target.minWords && " A little short."}
                       {totalWords > target.maxWords && " A little long."}
                     </div>
@@ -800,7 +827,7 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             const fixed = fixedSceneSeconds(scene);
             // "Voice decides": a scene with narration lasts as long as its voice.
             const followsVoice = sync === "voice" && fixed !== null && !!scene.narration.trim();
-            const wordLimit = fixed && !followsVoice ? mediaWordLimit(fixed) : null;
+            const wordLimit = fixed && !followsVoice ? mediaWordLimit(fixed, voiceSpeed) : null;
             return (
               <Card key={index} className="mb-3">
                 <Card.Header className="d-flex flex-wrap align-items-center gap-2">
@@ -823,10 +850,10 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                   </Form.Select>
                   <span className={`small ${wordLimit !== null && words > wordLimit ? "text-danger" : "text-muted"}`}>
                     {followsVoice
-                      ? `${words} words · ~${secondsFor(words)} sec (follows the voice; set ${fixed} sec)`
+                      ? `${words} words · ~${secondsFor(words, voiceSpeed)} sec (follows the voice; set ${fixed} sec)`
                       : fixed
                         ? `${words} of ${wordLimit} words · ${fixed} sec (set)`
-                        : `${words} words · ~${secondsFor(words)} sec`}
+                        : `${words} words · ~${secondsFor(words, voiceSpeed)} sec`}
                   </span>
                   <Button
                     size="sm"
@@ -1140,6 +1167,31 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                   </optgroup>
                 ))}
               </Form.Select>
+              <Form.Label htmlFor="voice-speed" className="small mb-0">
+                Speed
+              </Form.Label>
+              <Form.Select
+                id="voice-speed"
+                size="sm"
+                style={{ width: 100 }}
+                value={voiceSpeed}
+                disabled={!video.media_available}
+                title={
+                  video.media_available
+                    ? VOICE_SPEED_HELP[voiceSpeed]
+                    : "Run db/migrations/010_review_video_media.sql to choose the voice speed"
+                }
+                onChange={(e) => {
+                  stopPreview();
+                  setVoiceSpeed(e.target.value as Speed);
+                }}
+              >
+                {SPEEDS.map((speed) => (
+                  <option key={speed} value={speed}>
+                    {SPEED_LABELS[speed]}
+                  </option>
+                ))}
+              </Form.Select>
               {(hasSetSeconds || sync !== DEFAULT_SYNC_MODE) && (
                 <>
                   <Form.Label htmlFor="sync" className="small mb-0">
@@ -1218,6 +1270,9 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             <li>16:9 (1920×1080) for YouTube and the website</li>
             <li>9:16 (1080×1920) for Shorts and Reels</li>
           </ul>
+          <p className="mb-2 small">
+            Voice speed: <strong>{SPEED_LABELS[voiceSpeed]}</strong>. {VOICE_SPEED_HELP[voiceSpeed]}
+          </p>
           {hasSetSeconds && (
             <p className="mb-2 small">
               Sync: <strong>{SYNC_MODE_LABELS[sync]}</strong>. {SYNC_MODE_HELP[sync]}
@@ -1238,7 +1293,7 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
               : "Subtitles are always burned in until db/migrations/009_review_video_subtitles.sql is run."}
           </p>
           <p className="mb-2 small text-muted">
-            About {formatDuration(secondsFor(totalWords) + (draft?.scenes.length || 0))} long. Rendering
+            About {formatDuration(secondsFor(totalWords, voiceSpeed) + (draft?.scenes.length || 0))} long. Rendering
             usually takes {TYPICAL_MINUTES.render[lengthKey]} minutes and you can leave this page. Voice and subtitle timing cost about $
             {Math.max(0.01, ((secondsFor(totalWords) / 60) * TTS_USD_PER_MINUTE)).toFixed(2)}.
             {video.outputs && " The new videos replace the current ones."}
@@ -1272,6 +1327,26 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             value={instructions}
             onChange={(e) => setInstructions(e.target.value)}
           />
+          <Form.Label htmlFor="picture-speed" className="mt-3 mb-1">
+            Picture speed
+          </Form.Label>
+          <Form.Select
+            id="picture-speed"
+            value={pictureSpeed}
+            disabled={!video.media_available}
+            onChange={(e) => setPictureSpeed(e.target.value as Speed)}
+          >
+            {SPEEDS.map((speed) => (
+              <option key={speed} value={speed}>
+                {SPEED_LABELS[speed]}
+              </option>
+            ))}
+          </Form.Select>
+          <Form.Text>
+            {video.media_available
+              ? PICTURE_SPEED_HELP[pictureSpeed]
+              : "Run db/migrations/010_review_video_media.sql to choose the picture speed."}
+          </Form.Text>
         </Modal.Body>
         <Modal.Footer>
           <Button variant="secondary" onClick={() => setShowRegenerate(false)}>
@@ -1281,7 +1356,10 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             variant="primary"
             disabled={acting}
             onClick={async () => {
-              const ok = await act({ action: "regenerate_script", instructions }, "Writing a new script");
+              const ok = await act(
+                { action: "regenerate_script", instructions, picture_speed: pictureSpeed },
+                "Writing a new script"
+              );
               if (ok) {
                 setShowRegenerate(false);
                 setDirty(false);

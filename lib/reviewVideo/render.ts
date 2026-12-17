@@ -24,8 +24,10 @@ import { shortenNarration, type LineToShorten } from "./script";
 import { buildCaptions, toSrt, type Caption } from "./subtitles";
 import { PCM_BYTES_PER_SAMPLE, PCM_SAMPLE_RATE, pcmSeconds, speakPcm, transcribeWords, type TimedWord } from "./tts";
 import {
+  DEFAULT_SPEED,
   DEFAULT_SYNC_MODE,
   DEFAULT_VOICE,
+  VOICE_SPEED_FACTORS,
   countWords,
   fixedSceneSeconds,
   isTtsVoice,
@@ -35,6 +37,7 @@ import {
   type ArticleImage,
   type MediaItem,
   type ScriptScene,
+  type Speed,
   type SyncMode,
   type TtsVoice,
   type VideoScript,
@@ -90,7 +93,7 @@ export type RenderJob = {
   voice: string | null;
   /** Burn subtitles into the videos (1/0). Null when the column doesn't exist yet: defaults to on. */
   subtitles?: number | boolean | null;
-  /** The editor's uploads and the sync mode (JSON). Missing before migration 010. */
+  /** The editor's uploads, the sync mode and the voice speed (JSON). Missing before migration 010. */
   media_json?: string | null;
 };
 
@@ -244,7 +247,8 @@ async function voiceScene(
   ctx: RenderContext,
   signal: AbortSignal,
   dir: string,
-  syncMode: SyncMode = DEFAULT_SYNC_MODE
+  syncMode: SyncMode = DEFAULT_SYNC_MODE,
+  voiceSpeed: Speed = DEFAULT_SPEED
 ): Promise<VoicedScene> {
   let speech = await limits.speech(() => {
     signal.throwIfAborted();
@@ -256,11 +260,9 @@ async function voiceScene(
   // too long for it is read slightly faster (up to 1.25x, or 1.5x for "Exact
   // seconds") to fit. With "Voice decides", a scene with a voice follows it instead.
   const fixed = syncMode === "voice" && speech.length ? null : fixedSeconds(scene);
-  if (fixed && speech.length) {
-    const room = fixed - leadFor(index) - MEDIA_TAIL;
-    const limit = syncMode === "exact" ? EXACT_MAX_SPEED_UP : MAX_SPEED_UP;
-    const factor = room > 0 ? Math.min(limit, pcmSeconds(speech) / room) : 1;
-    if (factor > 1.01) speech = await speedUp(speech, factor, path.join(dir, `speech-${index}`), signal);
+  const tempo = voiceTempo(speech, fixed, index, syncMode, voiceSpeed);
+  if (speech.length && Math.abs(tempo - 1) > 0.01) {
+    speech = await changeTempo(speech, tempo, path.join(dir, `speech-${index}`), signal);
   }
 
   let heard: TimedWord[] | null = null;
@@ -305,11 +307,35 @@ function fixedSeconds(scene: ScriptScene): number | null {
   return fixedSceneSeconds(scene);
 }
 
-/** Plays speech faster without raising the pitch (FFmpeg atempo). */
-async function speedUp(pcm: Buffer, factor: number, base: string, signal: AbortSignal): Promise<Buffer> {
+/**
+ * How fast a scene's voice is played: the chosen voice speed, or faster when
+ * the scene has set seconds and the voice doesn't fit them. That speed-up is at
+ * most the sync limit over the chosen speed (1.25x, or 1.5x for "Exact
+ * seconds"), and never past the limit over the normal pace, so a Fast voice is
+ * not rushed further. A Slow voice stays slow wherever it fits.
+ */
+export function voiceTempo(
+  speech: Buffer,
+  fixed: number | null,
+  index: number,
+  syncMode: SyncMode = DEFAULT_SYNC_MODE,
+  voiceSpeed: Speed = DEFAULT_SPEED
+): number {
+  const chosen = VOICE_SPEED_FACTORS[voiceSpeed];
+  if (!fixed || !speech.length) return chosen;
+  const room = fixed - leadFor(index) - MEDIA_TAIL;
+  if (room <= 0) return chosen;
+  const limit = syncMode === "exact" ? EXACT_MAX_SPEED_UP : MAX_SPEED_UP;
+  const ceiling = Math.max(chosen, Math.min(chosen * limit, limit));
+  const needed = pcmSeconds(speech) / room;
+  return Math.min(ceiling, Math.max(chosen, needed));
+}
+
+/** Plays speech faster or slower without changing the pitch (FFmpeg atempo). */
+async function changeTempo(pcm: Buffer, factor: number, base: string, signal: AbortSignal): Promise<Buffer> {
   const pcmArgs = ["-f", "s16le", "-ar", String(PCM_SAMPLE_RATE), "-ac", "1"];
   const inPath = `${base}-in.pcm`;
-  const outPath = `${base}-fast.pcm`;
+  const outPath = `${base}-tempo.pcm`;
   try {
     await fs.promises.writeFile(inPath, pcm);
     await runFfmpeg([...pcmArgs, "-i", inPath, "-filter:a", `atempo=${factor.toFixed(3)}`, ...pcmArgs, outPath], { signal });
@@ -510,7 +536,8 @@ export async function makeVideos(
   ctx: RenderContext,
   dir: string,
   media: LoadedMedia = noMedia(),
-  syncMode: SyncMode = DEFAULT_SYNC_MODE
+  syncMode: SyncMode = DEFAULT_SYNC_MODE,
+  voiceSpeed: Speed = DEFAULT_SPEED
 ): Promise<VideoFiles> {
   const scenes = script.scenes;
   const count = scenes.length;
@@ -539,7 +566,7 @@ export async function makeVideos(
 
   // Every promise below is awaited further down, so none can reject unhandled.
   const voiced = scenes.map((scene, i) =>
-    guard(voiceScene(scene, i, count, voice, limits, ctx, signal, dir, syncMode))
+    guard(voiceScene(scene, i, count, voice, limits, ctx, signal, dir, syncMode, voiceSpeed))
   );
 
   // Both clips of a scene, started as soon as its voice is ready.
@@ -714,12 +741,12 @@ export async function deleteOutputs(keys: (string | null | undefined)[]) {
 
 // ---------------------------------------------------------------------------
 
-/** Scenes with set seconds whose narration has more words than fit in them. */
-function linesTooLong(script: VideoScript): LineToShorten[] {
+/** Scenes with set seconds whose narration has more words than fit in them at the chosen voice speed. */
+function linesTooLong(script: VideoScript, voiceSpeed: Speed): LineToShorten[] {
   return script.scenes.flatMap((scene, index) => {
     const seconds = fixedSceneSeconds(scene);
     if (!seconds || !scene.narration.trim()) return [];
-    const maxWords = mediaWordLimit(seconds);
+    const maxWords = mediaWordLimit(seconds, voiceSpeed);
     return countWords(scene.narration) > maxWords ? [{ index, seconds, maxWords }] : [];
   });
 }
@@ -736,8 +763,8 @@ function addTokens(ctx: RenderContext, usage: UsageTotals) {
  * Null when nothing changed. If Claude can't be reached, the lines stay as they
  * are and are read faster (up to 1.5x) instead.
  */
-async function shortenForExactSeconds(script: VideoScript, ctx: RenderContext): Promise<VideoScript | null> {
-  const targets = linesTooLong(script);
+async function shortenForExactSeconds(script: VideoScript, ctx: RenderContext, voiceSpeed: Speed): Promise<VideoScript | null> {
+  const targets = linesTooLong(script, voiceSpeed);
   if (!targets.length) return null;
   await ctx.progress(
     `Shortening ${targets.length} voiceover line${targets.length === 1 ? "" : "s"} to fit ${targets.length === 1 ? "its" : "their"} seconds`
@@ -768,10 +795,12 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
 
   let media: MediaItem[] = [];
   let syncMode: SyncMode = DEFAULT_SYNC_MODE;
+  let voiceSpeed: Speed = DEFAULT_SPEED;
   try {
     const plan = parseMediaPlan(job.media_json ? JSON.parse(job.media_json) : []);
     media = plan.items;
     syncMode = plan.syncMode;
+    voiceSpeed = plan.voiceSpeed;
   } catch {
     // Unreadable upload list: the scenes that used uploads get a plain background.
   }
@@ -787,7 +816,7 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
   const voice = isTtsVoice(job.voice) ? job.voice : DEFAULT_VOICE;
 
   if (syncMode === "exact") {
-    const shortened = await shortenForExactSeconds(script, ctx);
+    const shortened = await shortenForExactSeconds(script, ctx, voiceSpeed);
     if (shortened) {
       script = shortened;
       const json = JSON.stringify(script);
@@ -807,7 +836,7 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
     ctx.signal.throwIfAborted();
 
     const burnSubtitles = job.subtitles == null ? true : Boolean(Number(job.subtitles));
-    const files = await makeVideos(script, photos, voice, burnSubtitles, ctx, dir, uploads, syncMode);
+    const files = await makeVideos(script, photos, voice, burnSubtitles, ctx, dir, uploads, syncMode, voiceSpeed);
 
     await ctx.progress("Uploading the videos");
     const now = new Date();

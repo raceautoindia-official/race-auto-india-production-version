@@ -2,6 +2,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import sharp from "sharp";
 import type { ArticleForVideo } from "./article";
 import {
+  DEFAULT_SPEED,
   LENGTH_PRESETS,
   MEDIA_KIND_LABELS,
   SCENE_TYPES,
@@ -9,10 +10,12 @@ import {
   countWords,
   mediaWordLimit,
   normalizeScript,
+  sceneRange,
   type LengthPreset,
   type MediaItem,
   type ResearchFact,
   type ScriptScene,
+  type Speed,
   type SyncMode,
   type VideoScript,
 } from "./types";
@@ -52,7 +55,7 @@ Structure
 - A "verdict" card near the end with the overall assessment as 2-3 points.
 - End with an "outro" scene: one sentence pointing viewers to raceautoindia.com for the full review.
 - Leave out any card the material cannot support. Card narration should add context, not just read the points aloud.
-- Each scene's narration is 1-4 sentences. Leave points and cons empty where a scene type does not use them.
+- Each scene's narration is 1-4 sentences, unless the request sets a different picture pace. Leave points and cons empty where a scene type does not use them.
 
 Photos
 - The article's photos are numbered. Give every intro, photo and outro scene the photo that best matches its narration (an exterior shot for design, a cabin shot for the interior, and so on). Card scenes may use a photo as a dimmed background, or -1 for none.
@@ -145,15 +148,23 @@ async function mediaForClaude(item: MediaItem): Promise<string | null> {
   }
 }
 
-function mediaLabel(item: MediaItem, syncMode: SyncMode): string {
+function mediaLabel(item: MediaItem, syncMode: SyncMode, voiceSpeed: Speed): string {
   const what = `${MEDIA_KIND_LABELS[item.kind].toLowerCase()} ${item.type === "video" ? "video clip" : "photo"}`;
   const note = item.note ? `; editor's note: "${item.note.replace(/"/g, "'")}"` : "";
+  const limit = mediaWordLimit(item.seconds, voiceSpeed);
   const words =
     syncMode === "voice"
-      ? `about ${item.seconds} seconds, narration about ${mediaWordLimit(item.seconds)} words`
-      : `${item.seconds} seconds, narration at most ${mediaWordLimit(item.seconds)} words`;
+      ? `about ${item.seconds} seconds, narration about ${limit} words`
+      : `${item.seconds} seconds, narration at most ${limit} words`;
   return `Media ${item.id} (${what}, ${words}${note})`;
 }
+
+/** What the request says about the picture pace; nothing at the normal pace. */
+const PICTURE_PACE: Record<Speed, string> = {
+  slow: "\nPicture pace: slow. Each picture should stay on screen longer, so use fewer, longer scenes, each with 2-5 sentences of narration. With fewer scenes, leave out the least important cards rather than cut the narration short.",
+  normal: "",
+  fast: "\nPicture pace: fast. The picture should change often, so use many short scenes, each with 1-2 short sentences of narration. Split a topic over two or three photo scenes rather than one long one, each with its own photo where there are enough.",
+};
 
 const CARD_TYPES = new Set(["specs", "price", "comparison", "pros_cons", "verdict"]);
 
@@ -201,6 +212,10 @@ export type ScriptExtras = {
   comparisonSeconds?: number | null;
   /** "voice": scenes follow their narration, so the word limits are a guide. */
   syncMode?: SyncMode;
+  /** A faster voice fits more words into a scene with set seconds. */
+  voiceSpeed?: Speed;
+  /** Fewer, longer scenes (slow) or more, shorter ones (fast). */
+  pictureSpeed?: Speed;
 };
 
 export async function runScript(
@@ -234,10 +249,13 @@ export async function runScript(
   // The editor's own photos and clips (a still from each clip).
   const { media, keywords } = extras;
   const syncMode = extras.syncMode || "fit";
+  const voiceSpeed = extras.voiceSpeed || DEFAULT_SPEED;
+  const pictureSpeed = extras.pictureSpeed || DEFAULT_SPEED;
+  const sceneCount = sceneRange(preset, pictureSpeed);
   const cardSeconds = clampCardSeconds(extras.comparisonSeconds);
   const previews = await Promise.all(media.map(mediaForClaude));
   media.forEach((item, index) => {
-    content.push({ type: "text", text: `${mediaLabel(item, syncMode)}:` });
+    content.push({ type: "text", text: `${mediaLabel(item, syncMode, voiceSpeed)}:` });
     const data = previews[index];
     if (data) content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data } });
     else content.push({ type: "text", text: "(preview not available)" });
@@ -253,7 +271,7 @@ export async function runScript(
   content.push({
     type: "text",
     text: `Write the script for a ${length.label} review video.
-Total narration across all scenes: ${length.minWords}-${length.maxWords} words, in ${length.minScenes}-${length.maxScenes} scenes.
+Total narration across all scenes: ${length.minWords}-${length.maxWords} words, in ${sceneCount.minScenes}-${sceneCount.maxScenes} scenes.${PICTURE_PACE[pictureSpeed]}
 Article link for the description: ${articleLink(article)}
 
 <article>
@@ -285,8 +303,8 @@ The editor added no media of their own: use media "" on every scene.`
 
 ${
             syncMode === "voice"
-              ? `The comparison card stays on screen for about ${cardSeconds} seconds (as long as its narration), so aim for about ${mediaWordLimit(cardSeconds)} words of narration.`
-              : `The comparison card stays on screen for exactly ${cardSeconds} seconds, so its narration must be at most ${mediaWordLimit(cardSeconds)} words.`
+              ? `The comparison card stays on screen for about ${cardSeconds} seconds (as long as its narration), so aim for about ${mediaWordLimit(cardSeconds, voiceSpeed)} words of narration.`
+              : `The comparison card stays on screen for exactly ${cardSeconds} seconds, so its narration must be at most ${mediaWordLimit(cardSeconds, voiceSpeed)} words.`
           }`
         : ""
     }${

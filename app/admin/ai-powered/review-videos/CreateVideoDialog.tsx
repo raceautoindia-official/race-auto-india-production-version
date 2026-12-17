@@ -9,20 +9,27 @@ import { toast } from "react-toastify";
 import {
   CARD_SECONDS,
   DEFAULT_FEMALE_VOICE,
+  DEFAULT_SPEED,
   DEFAULT_SYNC_MODE,
   DEFAULT_VOICE,
   LENGTH_PRESETS,
   MEDIA_KINDS,
   MEDIA_KIND_LABELS,
   MEDIA_LIMITS,
+  PICTURE_SPEED_HELP,
+  SPEEDS,
+  SPEED_LABELS,
   SYNC_MODES,
   SYNC_MODE_HELP,
   SYNC_MODE_LABELS,
   TYPICAL_MINUTES,
   VOICE_GENDERS,
+  VOICE_SPEED_FACTORS,
+  VOICE_SPEED_HELP,
   WORDS_PER_MINUTE,
   clampCardSeconds,
   clampSeconds,
+  isSpeed,
   isSyncMode,
   isTtsVoice,
   mediaTypeOf,
@@ -34,6 +41,7 @@ import {
   type LengthPreset,
   type MediaKind,
   type MediaType,
+  type Speed,
   type SyncMode,
   type TtsVoice,
 } from "@/lib/reviewVideo/types";
@@ -109,7 +117,7 @@ function totalChoices(kind: MediaKind, count: number, current: number | null): n
 }
 
 /** One line under a section's heading explaining what its total does. */
-function totalHint(kind: MediaKind, count: number, total: number | null, sum: number): string {
+function totalHint(kind: MediaKind, count: number, total: number | null, sum: number, voiceSpeed: Speed): string {
   if (count > 0) {
     // Auto: each file keeps its own seconds.
     if (total === null) return "";
@@ -120,7 +128,7 @@ function totalHint(kind: MediaKind, count: number, total: number | null, sum: nu
   }
   if (!total) return "";
   if (kind === "competitor") {
-    return `No rival files, so the comparison card stays on screen ${total} seconds (voiceover up to ${mediaWordLimit(total)} words).`;
+    return `No rival files, so the comparison card stays on screen ${total} seconds (voiceover up to ${mediaWordLimit(total, voiceSpeed)} words).`;
   }
   return `${total} seconds, shared between the photos and videos you add here.`;
 }
@@ -130,6 +138,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
   const [preset, setPreset] = useState<LengthPreset>("standard");
   const [voice, setVoice] = useState<TtsVoice>(DEFAULT_VOICE);
   const [sync, setSync] = useState<SyncMode>(DEFAULT_SYNC_MODE);
+  const [voiceSpeed, setVoiceSpeed] = useState<Speed>(DEFAULT_SPEED);
+  const [pictureSpeed, setPictureSpeed] = useState<Speed>(DEFAULT_SPEED);
   const [items, setItems] = useState<Draft[]>([]);
   const [keywords, setKeywords] = useState("");
   const [totals, setTotals] = useState<Totals>(NO_TOTALS);
@@ -150,6 +160,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
     setPreset("standard");
     setVoice(DEFAULT_VOICE);
     setSync(DEFAULT_SYNC_MODE);
+    setVoiceSpeed(DEFAULT_SPEED);
+    setPictureSpeed(DEFAULT_SPEED);
     setItems([]);
     setKeywords("");
     totalsRef.current = NO_TOTALS;
@@ -167,6 +179,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
         if (v?.length_preset && v.length_preset in LENGTH_PRESETS) setPreset(v.length_preset);
         if (isTtsVoice(v?.voice)) setVoice(v.voice);
         if (isSyncMode(v?.sync_mode)) setSync(v.sync_mode);
+        if (isSpeed(v?.voice_speed)) setVoiceSpeed(v.voice_speed);
+        if (isSpeed(v?.picture_speed)) setPictureSpeed(v.picture_speed);
         setKeywords(Array.isArray(v?.keywords) ? v.keywords.join(", ") : "");
         const earlier: Draft[] = (Array.isArray(v?.media) ? v.media : []).map((m: any) => ({
             localId: `L${nextLocalId++}`,
@@ -391,7 +405,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
   // With no rival files, the Competitor total is how long the comparison card stays on screen.
   const cardSeconds = ready.some((d) => d.kind === "competitor") ? null : clampCardSeconds(totals.competitor);
   const plannedSeconds = mediaSeconds + (cardSeconds || 0);
-  const presetSeconds = Math.round((LENGTH_PRESETS[preset].maxWords / WORDS_PER_MINUTE) * 60);
+  // A faster voice says the same words in less time.
+  const presetSeconds = Math.round((LENGTH_PRESETS[preset].maxWords / WORDS_PER_MINUTE / VOICE_SPEED_FACTORS[voiceSpeed]) * 60);
   const keywordList = parseKeywords(keywords);
 
   const create = async () => {
@@ -416,6 +431,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
         comparison_seconds: cardSeconds,
         voice,
         sync,
+        voice_speed: voiceSpeed,
+        picture_speed: pictureSpeed,
       });
       router.push(`/admin/ai-powered/review-videos/${res.data.id}`);
     } catch (err: any) {
@@ -482,6 +499,42 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           <div className="small text-muted">Other voices can be tried in the editor afterwards.</div>
         </div>
 
+        <Form.Label className="fw-semibold">Voice speed</Form.Label>
+        <div className="mb-3">
+          {SPEEDS.map((speed) => (
+            <Form.Check
+              key={speed}
+              inline
+              type="radio"
+              id={`voice-speed-${speed}`}
+              name="voice-speed"
+              label={SPEED_LABELS[speed]}
+              checked={voiceSpeed === speed}
+              disabled={starting}
+              onChange={() => setVoiceSpeed(speed)}
+            />
+          ))}
+          <div className="small text-muted">{VOICE_SPEED_HELP[voiceSpeed]} You can change it in the editor and render again.</div>
+        </div>
+
+        <Form.Label className="fw-semibold">Picture speed</Form.Label>
+        <div className="mb-3">
+          {SPEEDS.map((speed) => (
+            <Form.Check
+              key={speed}
+              inline
+              type="radio"
+              id={`picture-speed-${speed}`}
+              name="picture-speed"
+              label={SPEED_LABELS[speed]}
+              checked={pictureSpeed === speed}
+              disabled={starting}
+              onChange={() => setPictureSpeed(speed)}
+            />
+          ))}
+          <div className="small text-muted">{PICTURE_SPEED_HELP[pictureSpeed]}</div>
+        </div>
+
         <div className="fw-semibold">Your own photos and videos (optional)</div>
         <p className="text-muted small mb-2">
           Up to {MEDIA_LIMITS.perSection} photos and videos in each section. Each one becomes a scene that lasts
@@ -497,7 +550,7 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           const sum = live.reduce((total, d) => total + d.seconds, 0);
           // With files, the box shows what they add up to; without, the total chosen (or Auto).
           const shown = live.length ? sum : totals[kind];
-          const hint = totalHint(kind, live.length, totals[kind], sum);
+          const hint = totalHint(kind, live.length, totals[kind], sum, voiceSpeed);
           const { perSection } = MEDIA_LIMITS;
           const full = live.length >= perSection;
           const over = live.length - perSection;
@@ -606,7 +659,7 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
                             ))}
                           </Form.Select>
                           <span className="small text-muted text-nowrap">
-                            sec · up to {mediaWordLimit(item.seconds)} words
+                            sec · up to {mediaWordLimit(item.seconds, voiceSpeed)} words
                             {item.type === "video" && item.duration && item.seconds > item.duration + 0.5 ? " · clip repeats" : ""}
                           </span>
                         </div>

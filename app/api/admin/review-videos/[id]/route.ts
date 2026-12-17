@@ -10,15 +10,18 @@ import {
   markIfInterrupted,
   mediaOf,
   parseJson,
+  pictureSpeedOf,
   rendersWhenScripted,
   startResearchJob,
   startScriptJob,
   syncModeOf,
+  voiceSpeedOf,
 } from "@/lib/reviewVideo/jobs";
 import { publicUrl, scriptHash } from "@/lib/reviewVideo/outputs";
 import {
   DEFAULT_VOICE,
   TTS_USD_PER_MINUTE,
+  isSpeed,
   isSyncMode,
   isTtsVoice,
   mediaPlanJson,
@@ -106,8 +109,10 @@ export async function GET(req: NextRequest, { params }: Params) {
         })),
         keywords: parseKeywords(row.keywords),
         comparison_seconds: comparisonSecondsOf(row),
-        // How the voice and set seconds are kept in step (saved with the uploads, migration 010).
+        // How the voice and set seconds are kept in step, and the pace (saved with the uploads, migration 010).
         sync_mode: syncModeOf(row),
+        voice_speed: voiceSpeedOf(row),
+        picture_speed: pictureSpeedOf(row),
         failed_step: row.failed_step,
         error_message: row.error_message,
         usage: {
@@ -171,9 +176,9 @@ export async function GET(req: NextRequest, { params }: Params) {
  * Body is one action:
  *   { action: "approve_facts", approved_ids: string[] }   facts_ready -> scripting
  *   { action: "save_script", script }                      saves edits (script_ready, done or failed render)
- *   { action: "regenerate_script", instructions?: string } -> scripting
+ *   { action: "regenerate_script", instructions?: string, picture_speed? } -> scripting
  *   { action: "redo_research" }                            -> researching (clears the script)
- *   { action: "render", voice, subtitles, sync? }          -> render_queued (starts the video worker if needed)
+ *   { action: "render", voice, subtitles, sync?, voice_speed? } -> render_queued (starts the video worker if needed)
  *   { action: "cancel_render" }                            render_queued/rendering -> back to the script
  */
 export async function PATCH(req: NextRequest, { params }: Params) {
@@ -273,7 +278,15 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         if (missingKey) return missingKey;
         const instructions =
           typeof body.instructions === "string" ? body.instructions.trim().slice(0, 2000) : "";
-        if (!(await claim(`script_instructions = ?, status = 'scripting'`, [instructions || null]))) {
+        const sets = ["script_instructions = ?", "status = 'scripting'"];
+        const values: unknown[] = [instructions || null];
+        // The picture speed is kept with the uploads (media_json, migration 010); rewritten only when it changes.
+        if ("media_json" in row && isSpeed(body.picture_speed) && body.picture_speed !== pictureSpeedOf(row)) {
+          const plan = parseMediaPlan(parseJson<unknown>(row.media_json));
+          sets.push("media_json = ?");
+          values.push(mediaPlanJson({ ...plan, pictureSpeed: body.picture_speed }));
+        }
+        if (!(await claim(sets.join(", "), values))) {
           return conflict("A step is already running for this video.");
         }
         startScriptJob(videoId, { render });
@@ -309,11 +322,15 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         const voice = isTtsVoice(body.voice) ? body.voice : DEFAULT_VOICE;
         const subtitles = body.subtitles === false ? 0 : 1;
         const hasSubtitleSetting = "subtitles" in row;
-        // The sync mode is kept with the uploads (media_json, migration 010); rewritten only when it changes.
+        // The sync mode and voice speed are kept with the uploads (media_json, migration 010); rewritten only when they change.
         let mediaJson: string | null | undefined;
-        if ("media_json" in row && isSyncMode(body.sync) && body.sync !== syncModeOf(row)) {
+        if ("media_json" in row) {
           const plan = parseMediaPlan(parseJson<unknown>(row.media_json));
-          mediaJson = mediaPlanJson({ ...plan, syncMode: body.sync });
+          const syncMode = isSyncMode(body.sync) ? body.sync : plan.syncMode;
+          const voiceSpeed = isSpeed(body.voice_speed) ? body.voice_speed : plan.voiceSpeed;
+          if (syncMode !== plan.syncMode || voiceSpeed !== plan.voiceSpeed) {
+            mediaJson = mediaPlanJson({ ...plan, syncMode, voiceSpeed });
+          }
         }
         const sets = ["status = 'render_queued'", "voice = ?"];
         const values: unknown[] = [voice];

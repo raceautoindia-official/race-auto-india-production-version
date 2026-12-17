@@ -11,6 +11,7 @@ import {
   parseMediaPlan,
   type MediaItem,
   type ResearchResult,
+  type Speed,
   type SyncMode,
 } from "./types";
 
@@ -106,6 +107,16 @@ export function syncModeOf(row: { media_json?: unknown }): SyncMode {
   return parseMediaPlan(parseJson<unknown>(row.media_json)).syncMode;
 }
 
+/** How fast the voice reads (default "normal"). */
+export function voiceSpeedOf(row: { media_json?: unknown }): Speed {
+  return parseMediaPlan(parseJson<unknown>(row.media_json)).voiceSpeed;
+}
+
+/** How often the picture changes: fewer or more scenes (default "normal"). */
+export function pictureSpeedOf(row: { media_json?: unknown }): Speed {
+  return parseMediaPlan(parseJson<unknown>(row.media_json)).pictureSpeed;
+}
+
 async function recordUsage(videoId: number, usage: UsageTotals) {
   await db.execute(
     `UPDATE review_videos
@@ -167,6 +178,8 @@ async function scriptStep(videoId: number, ctx: { step: Step }) {
       keywords: parseKeywords(row.keywords),
       comparisonSeconds: comparisonSecondsOf(row),
       syncMode: syncModeOf(row),
+      voiceSpeed: voiceSpeedOf(row),
+      pictureSpeed: pictureSpeedOf(row),
     }
   );
   await recordUsage(videoId, usage);

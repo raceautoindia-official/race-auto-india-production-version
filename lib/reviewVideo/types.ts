@@ -225,10 +225,50 @@ export function clampSeconds(value: unknown, fallback: number): number {
 
 /**
  * Most words of narration that fit a media scene of this length, leaving the
- * short pauses at the start and end of the scene.
+ * short pauses at the start and end of the scene. A faster voice fits more words.
  */
-export function mediaWordLimit(seconds: number): number {
-  return Math.max(0, Math.floor((seconds - 1) * 2.3));
+export function mediaWordLimit(seconds: number, voiceSpeed: Speed = DEFAULT_SPEED): number {
+  return Math.max(0, Math.floor((seconds - 1) * 2.3 * VOICE_SPEED_FACTORS[voiceSpeed]));
+}
+
+// ---------------------------------------------------------------------------
+// Pace: how fast the voice reads, and how often the picture changes.
+
+export const SPEEDS = ["slow", "normal", "fast"] as const;
+export type Speed = (typeof SPEEDS)[number];
+export const DEFAULT_SPEED: Speed = "normal";
+
+export const SPEED_LABELS: Record<Speed, string> = { slow: "Slow", normal: "Normal", fast: "Fast" };
+
+export function isSpeed(value: unknown): value is Speed {
+  return typeof value === "string" && (SPEEDS as readonly string[]).includes(value);
+}
+
+/** How fast the voiceover is played (pitch unchanged), against the normal reading pace. */
+export const VOICE_SPEED_FACTORS: Record<Speed, number> = { slow: 0.9, normal: 1, fast: 1.15 };
+
+export const VOICE_SPEED_HELP: Record<Speed, string> = {
+  slow: "About 10% slower: calm and easy to follow. The video runs a little longer.",
+  normal: "The standard reading pace.",
+  fast: "About 15% faster: brisk, good for Shorts and Reels. The video runs a little shorter.",
+};
+
+/** How many scenes the script has, against the normal number for its length. */
+const PICTURE_SPEED_SCENES: Record<Speed, number> = { slow: 0.65, normal: 1, fast: 1.5 };
+
+export const PICTURE_SPEED_HELP: Record<Speed, string> = {
+  slow: "Fewer, longer scenes: each picture stays on screen longer.",
+  normal: "The standard number of scenes.",
+  fast: "More, shorter scenes: the picture changes more often. Best when the article has plenty of photos or you add your own.",
+};
+
+/** The number of scenes Claude is asked for: the length's range, scaled by the picture speed. */
+export function sceneRange(preset: LengthPreset, pictureSpeed: Speed = DEFAULT_SPEED): { minScenes: number; maxScenes: number } {
+  const length = LENGTH_PRESETS[preset];
+  const factor = PICTURE_SPEED_SCENES[pictureSpeed];
+  const minScenes = Math.max(4, Math.round(length.minScenes * factor));
+  const maxScenes = Math.max(minScenes + 1, Math.round(length.maxScenes * factor));
+  return { minScenes, maxScenes };
 }
 
 /**
@@ -326,29 +366,41 @@ export function isSyncMode(value: unknown): value is SyncMode {
 /**
  * What a video's media_json holds: the editor's uploads and, when the
  * Competitor section had a total but no files, how long the comparison card
- * lasts, and the sync mode.
+ * lasts; the sync mode; and the voice and picture speeds.
  */
-export type MediaPlan = { items: MediaItem[]; comparisonSeconds: number | null; syncMode?: SyncMode };
+export type MediaPlan = {
+  items: MediaItem[];
+  comparisonSeconds: number | null;
+  syncMode?: SyncMode;
+  voiceSpeed?: Speed;
+  pictureSpeed?: Speed;
+};
 
-/** Reads media_json: a plain upload list, or {items, comparison_seconds, sync}. */
+/** Reads media_json: a plain upload list, or {items, comparison_seconds, sync, voice_speed, picture_speed}. */
 export function parseMediaPlan(input: unknown): Required<MediaPlan> {
-  if (Array.isArray(input)) return { items: normalizeMedia(input), comparisonSeconds: null, syncMode: DEFAULT_SYNC_MODE };
-  const obj: any = input && typeof input === "object" ? input : {};
+  const obj: any = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   return {
-    items: normalizeMedia(obj.items),
+    items: normalizeMedia(Array.isArray(input) ? input : obj.items),
     comparisonSeconds: clampCardSeconds(obj.comparison_seconds),
     syncMode: isSyncMode(obj.sync) ? obj.sync : DEFAULT_SYNC_MODE,
+    voiceSpeed: isSpeed(obj.voice_speed) ? obj.voice_speed : DEFAULT_SPEED,
+    pictureSpeed: isSpeed(obj.picture_speed) ? obj.picture_speed : DEFAULT_SPEED,
   };
 }
 
-/** What to store in media_json: a plain list unless the card has set seconds or the sync mode isn't the default; null when empty. */
+/** What to store in media_json: a plain list unless a setting isn't the default; null when there is nothing. */
 export function mediaPlanJson(plan: MediaPlan): string | null {
-  const sync = plan.syncMode && plan.syncMode !== DEFAULT_SYNC_MODE ? plan.syncMode : null;
-  if (plan.comparisonSeconds || sync) {
+  const changed = <T,>(value: T | undefined, standard: T) => (value !== undefined && value !== standard ? value : null);
+  const sync = changed(plan.syncMode, DEFAULT_SYNC_MODE);
+  const voiceSpeed = changed(plan.voiceSpeed, DEFAULT_SPEED);
+  const pictureSpeed = changed(plan.pictureSpeed, DEFAULT_SPEED);
+  if (plan.comparisonSeconds || sync || voiceSpeed || pictureSpeed) {
     return JSON.stringify({
       items: plan.items,
       ...(plan.comparisonSeconds ? { comparison_seconds: plan.comparisonSeconds } : {}),
       ...(sync ? { sync } : {}),
+      ...(voiceSpeed ? { voice_speed: voiceSpeed } : {}),
+      ...(pictureSpeed ? { picture_speed: pictureSpeed } : {}),
     });
   }
   return plan.items.length ? JSON.stringify(plan.items) : null;

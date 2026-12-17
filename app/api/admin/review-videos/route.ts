@@ -4,11 +4,13 @@ import { requireAdminPermission } from "@/lib/adminAuth";
 import { ensureVideoWorker } from "@/lib/reviewVideo/autostart";
 import { startResearchJob } from "@/lib/reviewVideo/jobs";
 import {
+  DEFAULT_SPEED,
   DEFAULT_VOICE,
   MEDIA_KIND_LABELS,
   MEDIA_LIMITS,
   clampCardSeconds,
   isLengthPreset,
+  isSpeed,
   isSyncMode,
   isTtsVoice,
   mediaPlanJson,
@@ -92,7 +94,8 @@ export async function GET(req: NextRequest) {
  * Body: { post_id: number, length_preset: "short" | "standard" | "long",
  *         media?: MediaItem[] (uploads from the form), keywords?: string[] | string,
  *         voice?: TtsVoice (Male / Female on the form; default onyx),
- *         sync?: SyncMode (how the voice and the set seconds are kept in step; default fit) }
+ *         sync?: SyncMode (how the voice and the set seconds are kept in step; default fit),
+ *         voice_speed?, picture_speed?: "slow" | "normal" | "fast" (default normal) }
  * Creates a video record and makes the video in the background, with no stops:
  * research, script, then the render.
  */
@@ -146,8 +149,11 @@ export async function POST(req: NextRequest) {
     const comparisonSeconds = media.some((item) => item.kind === "competitor")
       ? null
       : clampCardSeconds(body?.comparison_seconds);
+    const voiceSpeed = isSpeed(body?.voice_speed) ? body.voice_speed : DEFAULT_SPEED;
+    const pictureSpeed = isSpeed(body?.picture_speed) ? body.picture_speed : DEFAULT_SPEED;
+    const paced = voiceSpeed !== DEFAULT_SPEED || pictureSpeed !== DEFAULT_SPEED;
     let result: any;
-    if (media.length || keywords.length || comparisonSeconds) {
+    if (media.length || keywords.length || comparisonSeconds || paced) {
       try {
         [result] = await db.execute(
           `INSERT INTO review_videos (post_id, status, length_preset, created_by, media_json, keywords)
@@ -161,6 +167,8 @@ export async function POST(req: NextRequest) {
               comparisonSeconds,
               // Only matters for scenes with set seconds: the uploads and the comparison card.
               syncMode: (media.length || comparisonSeconds) && isSyncMode(body?.sync) ? body.sync : undefined,
+              voiceSpeed,
+              pictureSpeed,
             }),
             keywords.join(", ") || null,
           ]
@@ -170,7 +178,7 @@ export async function POST(req: NextRequest) {
           return NextResponse.json(
             {
               error:
-                "Your own photos, videos, keywords and the comparison card seconds need a database update first: run db/migrations/010_review_video_media.sql.",
+                "Your own photos, videos, keywords, the comparison card seconds and the voice and picture speeds need a database update first: run db/migrations/010_review_video_media.sql.",
             },
             { status: 409 }
           );
