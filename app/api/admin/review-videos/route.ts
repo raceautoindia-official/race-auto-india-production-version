@@ -4,11 +4,17 @@ import { requireAdminPermission } from "@/lib/adminAuth";
 import { ensureVideoWorker } from "@/lib/reviewVideo/autostart";
 import { startResearchJob } from "@/lib/reviewVideo/jobs";
 import {
+  DEFAULT_VOICE,
+  MEDIA_KIND_LABELS,
+  MEDIA_LIMITS,
   clampCardSeconds,
   isLengthPreset,
+  isSyncMode,
+  isTtsVoice,
   mediaPlanJson,
   normalizeMedia,
   parseKeywords,
+  sectionOverLimit,
 } from "@/lib/reviewVideo/types";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -84,7 +90,9 @@ export async function GET(req: NextRequest) {
 /**
  * POST /api/admin/review-videos
  * Body: { post_id: number, length_preset: "short" | "standard" | "long",
- *         media?: MediaItem[] (uploads from the form), keywords?: string[] | string }
+ *         media?: MediaItem[] (uploads from the form), keywords?: string[] | string,
+ *         voice?: TtsVoice (Male / Female on the form; default onyx),
+ *         sync?: SyncMode (how the voice and the set seconds are kept in step; default fit) }
  * Creates a video record and makes the video in the background, with no stops:
  * research, script, then the render.
  */
@@ -124,6 +132,15 @@ export async function POST(req: NextRequest) {
     }
 
     const media = normalizeMedia(body?.media);
+    const full = sectionOverLimit(media);
+    if (full) {
+      return NextResponse.json(
+        {
+          error: `${MEDIA_KIND_LABELS[full]} has ${media.filter((m) => m.kind === full).length} photos and videos; each section takes up to ${MEDIA_LIMITS.perSection}. Remove some and try again.`,
+        },
+        { status: 400 }
+      );
+    }
     const keywords = parseKeywords(body?.keywords);
     // The Competitor total sets the comparison card's length only when there are no competitor files.
     const comparisonSeconds = media.some((item) => item.kind === "competitor")
@@ -139,7 +156,12 @@ export async function POST(req: NextRequest) {
             postId,
             preset,
             auth.user.id,
-            mediaPlanJson({ items: media, comparisonSeconds }),
+            mediaPlanJson({
+              items: media,
+              comparisonSeconds,
+              // Only matters for scenes with set seconds: the uploads and the comparison card.
+              syncMode: (media.length || comparisonSeconds) && isSyncMode(body?.sync) ? body.sync : undefined,
+            }),
             keywords.join(", ") || null,
           ]
         );
@@ -163,6 +185,14 @@ export async function POST(req: NextRequest) {
       );
     }
     const videoId = Number(result.insertId);
+    // The voice the automatic render uses (kept when the script is done).
+    const voice = isTtsVoice(body?.voice) ? body.voice : DEFAULT_VOICE;
+    try {
+      await db.execute(`UPDATE review_videos SET voice = ? WHERE id = ?`, [voice, videoId]);
+    } catch (err: any) {
+      // Before migration 008 there is no voice column (and no rendering yet).
+      if (err?.code !== "ER_BAD_FIELD_ERROR") console.error("review video voice not saved:", err);
+    }
     startResearchJob(videoId, { render: true });
     return NextResponse.json({ id: videoId });
   } catch (err) {

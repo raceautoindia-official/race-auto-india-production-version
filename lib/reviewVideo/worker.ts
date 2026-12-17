@@ -3,6 +3,7 @@ import sharp from "sharp";
 import type { PoolConnection } from "mysql2/promise";
 import db from "@/lib/db";
 import { WORKER_LOCK } from "./autostart";
+import { emptyUsage, type UsageTotals } from "./claude";
 import { ffmpegPath } from "./ffmpeg";
 import { deleteOutputs, renderReviewVideo, type RenderContext, type RenderJob } from "./render";
 
@@ -206,12 +207,19 @@ async function processJob(job: JobRow, controller: AbortController, isStopping: 
     }
   };
 
+  const usage = emptyUsage();
   const ctx: RenderContext = {
     signal: controller.signal,
     voiceSeconds: 0,
+    usage,
     progress: async (message) => {
       controller.signal.throwIfAborted();
       await touch(message);
+    },
+    // Lines shortened for "Exact seconds". The script can't be edited while rendering.
+    saveScript: async (json) => {
+      controller.signal.throwIfAborted();
+      await db.execute(`UPDATE review_videos SET script_json = ? WHERE id = ? AND status = 'rendering'`, [json, job.id]);
     },
   };
 
@@ -231,6 +239,7 @@ async function processJob(job: JobRow, controller: AbortController, isStopping: 
            output_landscape_key = ?, output_portrait_key = ?, thumbnail_key = ?,
            ${job.hasSubtitleColumns ? "subtitles_key = ?," : ""}
            duration_seconds = ?, voice_seconds = voice_seconds + ?,
+           input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
            failed_step = NULL, error_message = NULL
        WHERE id = ? AND status = 'rendering'`,
       [
@@ -241,6 +250,8 @@ async function processJob(job: JobRow, controller: AbortController, isStopping: 
         ...(job.hasSubtitleColumns ? [result.subtitlesKey] : []),
         result.durationSeconds.toFixed(2),
         ctx.voiceSeconds.toFixed(2),
+        usage.input,
+        usage.output,
         job.id,
       ]
     );
@@ -261,11 +272,11 @@ async function processJob(job: JobRow, controller: AbortController, isStopping: 
     } else {
       // Cancelled while uploading: keep the old files, drop the new ones.
       await deleteOutputs(newKeys);
-      await recordVoice(job.id, ctx.voiceSeconds);
+      await recordVoice(job.id, ctx.voiceSeconds, usage);
       log(`Video #${job.id} was cancelled at the end; new files removed.`);
     }
   } catch (err: any) {
-    await recordVoice(job.id, ctx.voiceSeconds);
+    await recordVoice(job.id, ctx.voiceSeconds, usage);
     if (isStopping()) {
       // The worker is being restarted: put the job back in the queue.
       await db.execute(
@@ -291,15 +302,27 @@ async function processJob(job: JobRow, controller: AbortController, isStopping: 
   }
 }
 
-async function recordVoice(videoId: number, seconds: number) {
-  if (seconds <= 0) return;
-  try {
-    await db.execute(`UPDATE review_videos SET voice_seconds = voice_seconds + ? WHERE id = ?`, [
-      seconds.toFixed(2),
-      videoId,
-    ]);
-  } catch (err) {
-    log(`Could not record voiceover usage for #${videoId}:`, err);
+/** Adds what a render that didn't finish used: voiceover seconds and Claude tokens (lines shortened). */
+async function recordVoice(videoId: number, seconds: number, usage: UsageTotals) {
+  if (seconds > 0) {
+    try {
+      await db.execute(`UPDATE review_videos SET voice_seconds = voice_seconds + ? WHERE id = ?`, [
+        seconds.toFixed(2),
+        videoId,
+      ]);
+    } catch (err) {
+      log(`Could not record voiceover usage for #${videoId}:`, err);
+    }
+  }
+  if (usage.input > 0 || usage.output > 0) {
+    try {
+      await db.execute(
+        `UPDATE review_videos SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ? WHERE id = ?`,
+        [usage.input, usage.output, videoId]
+      );
+    } catch (err) {
+      log(`Could not record Claude usage for #${videoId}:`, err);
+    }
   }
 }
 

@@ -8,21 +8,34 @@ import { Badge, Button, Form, Modal, ProgressBar } from "react-bootstrap";
 import { toast } from "react-toastify";
 import {
   CARD_SECONDS,
+  DEFAULT_FEMALE_VOICE,
+  DEFAULT_SYNC_MODE,
+  DEFAULT_VOICE,
   LENGTH_PRESETS,
   MEDIA_KINDS,
   MEDIA_KIND_LABELS,
   MEDIA_LIMITS,
+  SYNC_MODES,
+  SYNC_MODE_HELP,
+  SYNC_MODE_LABELS,
   TYPICAL_MINUTES,
+  VOICE_GENDERS,
   WORDS_PER_MINUTE,
   clampCardSeconds,
   clampSeconds,
+  isSyncMode,
+  isTtsVoice,
   mediaTypeOf,
   mediaWordLimit,
   parseKeywords,
+  sectionOverLimit,
   splitSeconds,
+  voiceName,
   type LengthPreset,
   type MediaKind,
   type MediaType,
+  type SyncMode,
+  type TtsVoice,
 } from "@/lib/reviewVideo/types";
 
 const API = `${process.env.NEXT_PUBLIC_BACKEND_URL}api/admin/review-videos`;
@@ -35,6 +48,8 @@ const ACCEPT =
 const KIND_HELP: Record<MediaKind, string> = {
   exterior: "Outside shots of the vehicle: front, side, rear, details.",
   interior: "Cabin, dashboard, seats, load area, controls.",
+  performance: "The vehicle on the move: acceleration, cornering, off-road, pulling a load.",
+  testing: "Test drives and test runs: braking, ride quality, mileage, load or gradient tests.",
   competitor:
     "Rival models. Write the model in the note. If you add none, Claude looks up the main rivals online (with sources) and shows a comparison table.",
 };
@@ -70,7 +85,7 @@ const SECOND_CHOICES = Array.from(
 
 /** A section's total seconds; null = Auto (each file keeps its own seconds). */
 type Totals = Record<MediaKind, number | null>;
-const NO_TOTALS: Totals = { exterior: null, interior: null, competitor: null };
+const NO_TOTALS: Totals = { exterior: null, interior: null, performance: null, testing: null, competitor: null };
 
 const TOTAL_STEPS = [2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 45, 50, 60, 75, 90, 120, 150, 180];
 /** Most seconds offered for a section that has no files yet. */
@@ -113,6 +128,8 @@ function totalHint(kind: MediaKind, count: number, total: number | null, sum: nu
 export default function CreateVideoDialog({ target, onClose }: { target: CreateTarget | null; onClose: () => void }) {
   const router = useRouter();
   const [preset, setPreset] = useState<LengthPreset>("standard");
+  const [voice, setVoice] = useState<TtsVoice>(DEFAULT_VOICE);
+  const [sync, setSync] = useState<SyncMode>(DEFAULT_SYNC_MODE);
   const [items, setItems] = useState<Draft[]>([]);
   const [keywords, setKeywords] = useState("");
   const [totals, setTotals] = useState<Totals>(NO_TOTALS);
@@ -131,6 +148,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
   useEffect(() => {
     if (!target) return;
     setPreset("standard");
+    setVoice(DEFAULT_VOICE);
+    setSync(DEFAULT_SYNC_MODE);
     setItems([]);
     setKeywords("");
     totalsRef.current = NO_TOTALS;
@@ -146,6 +165,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
         if (cancelled) return;
         const v = res.data?.video;
         if (v?.length_preset && v.length_preset in LENGTH_PRESETS) setPreset(v.length_preset);
+        if (isTtsVoice(v?.voice)) setVoice(v.voice);
+        if (isSyncMode(v?.sync_mode)) setSync(v.sync_mode);
         setKeywords(Array.isArray(v?.keywords) ? v.keywords.join(", ") : "");
         const earlier: Draft[] = (Array.isArray(v?.media) ? v.media : []).map((m: any) => ({
             localId: `L${nextLocalId++}`,
@@ -305,13 +326,18 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
 
   const addFiles = (kind: MediaKind, files: FileList | null) => {
     if (!files?.length) return;
-    const room = MEDIA_LIMITS.maxItems - itemsRef.current.length;
+    // Each section takes up to MEDIA_LIMITS.perSection photos and videos (failed uploads don't count).
+    const { perSection } = MEDIA_LIMITS;
+    const label = MEDIA_KIND_LABELS[kind];
+    const room = perSection - itemsRef.current.filter((d) => d.kind === kind && d.status !== "failed").length;
     if (room <= 0) {
-      toast.warn(`You can add up to ${MEDIA_LIMITS.maxItems} photos and videos.`);
+      toast.warn(`${label} is full: each section takes up to ${perSection} photos and videos.`);
       return;
     }
     const chosen = Array.from(files).slice(0, room);
-    if (files.length > room) toast.warn(`Only the first ${room} file(s) were added (limit ${MEDIA_LIMITS.maxItems}).`);
+    if (files.length > room) {
+      toast.warn(`Only the first ${room} file${room === 1 ? " was" : "s were"} added: ${label} takes up to ${perSection}.`);
+    }
     const added: Draft[] = [];
     for (const file of chosen) {
       const type = mediaTypeOf(file.name);
@@ -359,6 +385,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
 
   const ready = MEDIA_KINDS.flatMap((kind) => items.filter((d) => d.kind === kind && d.status === "ready"));
   const uploading = items.some((d) => d.status === "uploading");
+  // Only possible with an earlier version's files (made before the limit): remove some first.
+  const overSection = sectionOverLimit(items.filter((d) => d.status !== "failed"));
   const mediaSeconds = ready.reduce((sum, d) => sum + d.seconds, 0);
   // With no rival files, the Competitor total is how long the comparison card stays on screen.
   const cardSeconds = ready.some((d) => d.kind === "competitor") ? null : clampCardSeconds(totals.competitor);
@@ -386,6 +414,8 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
         })),
         keywords: keywordList,
         comparison_seconds: cardSeconds,
+        voice,
+        sync,
       });
       router.push(`/admin/ai-powered/review-videos/${res.data.id}`);
     } catch (err: any) {
@@ -427,11 +457,37 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           ))}
         </div>
 
+        <Form.Label className="fw-semibold">Voiceover</Form.Label>
+        <div className="mb-3">
+          {(["male", "female"] as const).map((gender) => {
+            // Keeps a voice of that kind chosen for the last version; otherwise the standard one.
+            const pick = VOICE_GENDERS[voice] === gender ? voice : gender === "male" ? DEFAULT_VOICE : DEFAULT_FEMALE_VOICE;
+            return (
+              <Form.Check
+                key={gender}
+                inline
+                type="radio"
+                id={`voice-${gender}`}
+                name="voice"
+                label={`${gender === "male" ? "Male" : "Female"} (${voiceName(pick)})`}
+                checked={VOICE_GENDERS[voice] === gender}
+                disabled={starting}
+                onChange={() => setVoice(pick)}
+              />
+            );
+          })}
+          {VOICE_GENDERS[voice] === "neutral" && (
+            <Form.Check inline type="radio" id="voice-neutral" name="voice" label={`Neutral (${voiceName(voice)})`} checked readOnly />
+          )}
+          <div className="small text-muted">Other voices can be tried in the editor afterwards.</div>
+        </div>
+
         <div className="fw-semibold">Your own photos and videos (optional)</div>
         <p className="text-muted small mb-2">
-          Each one becomes a scene that lasts exactly the seconds you set; the voiceover is written to fit
-          (about 2 words a second). Set a section&apos;s Total and it is shared evenly between its files. Anything
-          you leave empty is made from the article&apos;s photos, as before.
+          Up to {MEDIA_LIMITS.perSection} photos and videos in each section. Each one becomes a scene that lasts
+          the seconds you set; the voiceover is written to fit (about 2 words a second). Set a
+          section&apos;s Total and it is shared evenly between its files. Anything you leave empty is made from
+          the article&apos;s photos, as before.
           {prefilling && " Loading the previous version's media..."}
         </p>
 
@@ -442,11 +498,18 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           // With files, the box shows what they add up to; without, the total chosen (or Auto).
           const shown = live.length ? sum : totals[kind];
           const hint = totalHint(kind, live.length, totals[kind], sum);
+          const { perSection } = MEDIA_LIMITS;
+          const full = live.length >= perSection;
+          const over = live.length - perSection;
+          const addOff = starting || prefilling || full;
           return (
             <div key={kind} className="border rounded p-2 mb-2">
               <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
                 <div style={{ flex: "1 1 260px" }}>
                   <span className="fw-semibold">{MEDIA_KIND_LABELS[kind]}</span>
+                  <span className={`small ms-2 ${over > 0 ? "text-danger fw-semibold" : full ? "text-success" : "text-muted"}`}>
+                    {live.length} of {perSection}
+                  </span>
                   <div className="small text-muted">{KIND_HELP[kind]}</div>
                 </div>
                 <div className="d-flex align-items-center gap-2">
@@ -471,14 +534,17 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
                     </Form.Select>
                     <span className="small text-muted">sec</span>
                   </div>
-                  <Form.Label className={`btn btn-outline-primary btn-sm mb-0 text-nowrap${starting || prefilling ? " disabled" : ""}`}>
+                  <Form.Label
+                    className={`btn btn-outline-primary btn-sm mb-0 text-nowrap${addOff ? " disabled" : ""}`}
+                    title={full ? `Full: up to ${perSection} photos and videos in each section` : undefined}
+                  >
                     + Add photos / videos
                     <input
                       type="file"
                       accept={ACCEPT}
                       multiple
                       hidden
-                      disabled={starting || prefilling}
+                      disabled={addOff}
                       onChange={(e) => {
                         addFiles(kind, e.target.files);
                         e.target.value = "";
@@ -488,6 +554,11 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
                 </div>
               </div>
               {hint && <div className="small text-primary mt-1">{hint}</div>}
+              {over > 0 && (
+                <div className="small text-danger mt-1">
+                  Remove {over} to create the video: each section takes up to {perSection} photos and videos.
+                </div>
+              )}
 
               {group.map((item, index) => (
                 <div key={item.localId} className="d-flex align-items-start gap-2 mt-2 pt-2 border-top">
@@ -572,6 +643,30 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
           </div>
         )}
 
+        {(ready.length > 0 || cardSeconds) && (
+          <div className="border rounded p-2 mb-2">
+            <div className="fw-semibold small mb-1">When a voiceover and its scene&apos;s seconds don&apos;t match</div>
+            {SYNC_MODES.map((mode) => (
+              <Form.Check
+                key={mode}
+                type="radio"
+                id={`sync-${mode}`}
+                name="sync"
+                label={
+                  <>
+                    {SYNC_MODE_LABELS[mode]}
+                    {mode === DEFAULT_SYNC_MODE && <span className="text-muted"> (standard)</span>}
+                    <span className="d-block small text-muted">{SYNC_MODE_HELP[mode]}</span>
+                  </>
+                }
+                checked={sync === mode}
+                disabled={starting}
+                onChange={() => setSync(mode)}
+              />
+            ))}
+          </div>
+        )}
+
         <Form.Group className="mt-3">
           <Form.Label className="fw-semibold mb-1">Keywords (optional)</Form.Label>
           <Form.Control
@@ -597,7 +692,7 @@ export default function CreateVideoDialog({ target, onClose }: { target: CreateT
         <Button variant="secondary" disabled={starting} onClick={close}>
           Cancel
         </Button>
-        <Button variant="success" disabled={starting || uploading || prefilling || !target} onClick={create}>
+        <Button variant="success" disabled={starting || uploading || prefilling || !target || !!overSection} onClick={create}>
           {starting ? "Starting..." : "Create video"}
         </Button>
       </Modal.Footer>

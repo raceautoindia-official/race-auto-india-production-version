@@ -11,6 +11,7 @@ import {
   parseMediaPlan,
   type MediaItem,
   type ResearchResult,
+  type SyncMode,
 } from "./types";
 
 /**
@@ -100,6 +101,11 @@ export function comparisonSecondsOf(row: { media_json?: unknown }): number | nul
   return parseMediaPlan(parseJson<unknown>(row.media_json)).comparisonSeconds;
 }
 
+/** How the voice and the set seconds of scenes are kept in step (default "fit"). */
+export function syncModeOf(row: { media_json?: unknown }): SyncMode {
+  return parseMediaPlan(parseJson<unknown>(row.media_json)).syncMode;
+}
+
 async function recordUsage(videoId: number, usage: UsageTotals) {
   await db.execute(
     `UPDATE review_videos
@@ -156,7 +162,12 @@ async function scriptStep(videoId: number, ctx: { step: Step }) {
     preset,
     approvedFacts,
     row.script_instructions ? String(row.script_instructions) : null,
-    { media: mediaOf(row), keywords: parseKeywords(row.keywords), comparisonSeconds: comparisonSecondsOf(row) }
+    {
+      media: mediaOf(row),
+      keywords: parseKeywords(row.keywords),
+      comparisonSeconds: comparisonSecondsOf(row),
+      syncMode: syncModeOf(row),
+    }
   );
   await recordUsage(videoId, usage);
 
@@ -174,8 +185,9 @@ async function scriptStep(videoId: number, ctx: { step: Step }) {
 }
 
 /**
- * One-click videos: saves the script and queues the render with the default
- * voice. False if rendering isn't set up yet (migration 008 not run); the video
+ * One-click videos: saves the script and queues the render with the voice picked
+ * on the Create video form (the default voice if none was saved). False if
+ * rendering isn't set up yet (migration 008 not run); the video
  * then stops at the script.
  */
 async function saveScriptAndQueueRender(videoId: number, json: string): Promise<boolean> {

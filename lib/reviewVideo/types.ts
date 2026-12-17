@@ -49,24 +49,50 @@ export type VideoStatus =
 export const IN_PROGRESS_STATUSES: VideoStatus[] = ["researching", "scripting"];
 export const RENDER_STATUSES: VideoStatus[] = ["render_queued", "rendering"];
 
-/** OpenAI voices offered for the voiceover. */
+/** OpenAI voices offered for the voiceover: male voices first, then female, then neutral. */
 export const TTS_VOICES = [
   "onyx",
   "ash",
   "echo",
-  "alloy",
-  "sage",
+  "fable",
   "coral",
   "nova",
   "shimmer",
-  "fable",
+  "sage",
+  "alloy",
 ] as const;
 
 export type TtsVoice = (typeof TTS_VOICES)[number];
+/** Male: used unless the editor picks Female. */
 export const DEFAULT_VOICE: TtsVoice = "onyx";
+/** Used when the editor picks Female on the Create video form. */
+export const DEFAULT_FEMALE_VOICE: TtsVoice = "coral";
+
+export type VoiceGender = "male" | "female" | "neutral";
+export const VOICE_GENDERS: Record<TtsVoice, VoiceGender> = {
+  onyx: "male",
+  ash: "male",
+  echo: "male",
+  fable: "male",
+  coral: "female",
+  nova: "female",
+  shimmer: "female",
+  sage: "female",
+  alloy: "neutral",
+};
 
 export function isTtsVoice(value: unknown): value is TtsVoice {
   return typeof value === "string" && (TTS_VOICES as readonly string[]).includes(value);
+}
+
+/** "Onyx" */
+export function voiceName(voice: string): string {
+  return voice.charAt(0).toUpperCase() + voice.slice(1);
+}
+
+/** "Onyx (male)" */
+export function voiceLabel(voice: string): string {
+  return isTtsVoice(voice) ? `${voiceName(voice)} (${VOICE_GENDERS[voice]})` : voiceName(voice);
 }
 
 /**
@@ -127,12 +153,14 @@ export type ScriptScene = {
 // ---------------------------------------------------------------------------
 // Editor uploads: photos and video clips added when creating a video.
 
-export const MEDIA_KINDS = ["exterior", "interior", "competitor"] as const;
+export const MEDIA_KINDS = ["exterior", "interior", "performance", "testing", "competitor"] as const;
 export type MediaKind = (typeof MEDIA_KINDS)[number];
 
 export const MEDIA_KIND_LABELS: Record<MediaKind, string> = {
   exterior: "Exterior",
   interior: "Interior",
+  performance: "Performance",
+  testing: "Testing",
   competitor: "Competitor",
 };
 
@@ -162,7 +190,10 @@ export type MediaItem = {
 export const MEDIA_KEY_PREFIX = "uploads/review-videos/media/";
 
 export const MEDIA_LIMITS = {
-  maxItems: 20,
+  /** Photos and videos together, in each section (checked when a video is created). */
+  perSection: 5,
+  /** In all: every section full (5 sections x 5). */
+  maxItems: 25,
   minSeconds: 2,
   maxSeconds: 30,
   photoSeconds: 5,
@@ -224,6 +255,14 @@ export function clampCardSeconds(value: unknown): number | null {
   return Math.min(CARD_SECONDS.max, Math.max(CARD_SECONDS.min, n));
 }
 
+/**
+ * The first section with more photos and videos than MEDIA_LIMITS.perSection, or null.
+ * Checked for new videos only: older ones keep what they were made with.
+ */
+export function sectionOverLimit(items: { kind: MediaKind }[]): MediaKind | null {
+  return MEDIA_KINDS.find((kind) => items.filter((item) => item.kind === kind).length > MEDIA_LIMITS.perSection) ?? null;
+}
+
 /** Coerces an untrusted media list (from the form or the database). Renumbers ids M1, M2... */
 export function normalizeMedia(input: unknown): MediaItem[] {
   const list = Array.isArray(input) ? input : [];
@@ -256,22 +295,61 @@ export function normalizeMedia(input: unknown): MediaItem[] {
 }
 
 /**
- * What a video's media_json holds: the editor's uploads and, when the
- * Competitor section had a total but no files, how long the comparison card lasts.
+ * How the voice and the set seconds of a scene with the editor's photo or clip
+ * (or a comparison card given seconds) are kept in step when they don't match.
+ * fit: the scene keeps its seconds; the voice is read up to 1.25x faster, and
+ *   the scene grows only if it still doesn't fit (the way it always worked).
+ * voice: a scene with narration lasts as long as its voice; its seconds are a guide.
+ * exact: the scene keeps its seconds; lines too long are shortened by Claude
+ *   before the voice is recorded, and the voice may be read up to 1.5x faster.
  */
-export type MediaPlan = { items: MediaItem[]; comparisonSeconds: number | null };
+export const SYNC_MODES = ["fit", "voice", "exact"] as const;
+export type SyncMode = (typeof SYNC_MODES)[number];
+export const DEFAULT_SYNC_MODE: SyncMode = "fit";
 
-/** Reads media_json: a plain upload list, or {items, comparison_seconds}. */
-export function parseMediaPlan(input: unknown): MediaPlan {
-  if (Array.isArray(input)) return { items: normalizeMedia(input), comparisonSeconds: null };
-  const obj: any = input && typeof input === "object" ? input : {};
-  return { items: normalizeMedia(obj.items), comparisonSeconds: clampCardSeconds(obj.comparison_seconds) };
+export const SYNC_MODE_LABELS: Record<SyncMode, string> = {
+  fit: "Clips keep their seconds",
+  voice: "Voice decides",
+  exact: "Exact seconds",
+};
+
+export const SYNC_MODE_HELP: Record<SyncMode, string> = {
+  fit: "A voiceover a little too long is read up to 1.25x faster; if it still doesn't fit, that scene runs longer.",
+  voice: "Each scene lasts as long as its voiceover, so nothing is rushed. Scenes without voiceover keep their seconds; a clip shorter than its voiceover plays again.",
+  exact: "Scenes keep exactly their seconds. Claude shortens any voiceover too long for its scene before recording, and the voice may be read up to 1.5x faster.",
+};
+
+export function isSyncMode(value: unknown): value is SyncMode {
+  return typeof value === "string" && (SYNC_MODES as readonly string[]).includes(value);
 }
 
-/** What to store in media_json: a plain list unless the card has set seconds; null when empty. */
+/**
+ * What a video's media_json holds: the editor's uploads and, when the
+ * Competitor section had a total but no files, how long the comparison card
+ * lasts, and the sync mode.
+ */
+export type MediaPlan = { items: MediaItem[]; comparisonSeconds: number | null; syncMode?: SyncMode };
+
+/** Reads media_json: a plain upload list, or {items, comparison_seconds, sync}. */
+export function parseMediaPlan(input: unknown): Required<MediaPlan> {
+  if (Array.isArray(input)) return { items: normalizeMedia(input), comparisonSeconds: null, syncMode: DEFAULT_SYNC_MODE };
+  const obj: any = input && typeof input === "object" ? input : {};
+  return {
+    items: normalizeMedia(obj.items),
+    comparisonSeconds: clampCardSeconds(obj.comparison_seconds),
+    syncMode: isSyncMode(obj.sync) ? obj.sync : DEFAULT_SYNC_MODE,
+  };
+}
+
+/** What to store in media_json: a plain list unless the card has set seconds or the sync mode isn't the default; null when empty. */
 export function mediaPlanJson(plan: MediaPlan): string | null {
-  if (plan.comparisonSeconds) {
-    return JSON.stringify({ items: plan.items, comparison_seconds: plan.comparisonSeconds });
+  const sync = plan.syncMode && plan.syncMode !== DEFAULT_SYNC_MODE ? plan.syncMode : null;
+  if (plan.comparisonSeconds || sync) {
+    return JSON.stringify({
+      items: plan.items,
+      ...(plan.comparisonSeconds ? { comparison_seconds: plan.comparisonSeconds } : {}),
+      ...(sync ? { sync } : {}),
+    });
   }
   return plan.items.length ? JSON.stringify(plan.items) : null;
 }

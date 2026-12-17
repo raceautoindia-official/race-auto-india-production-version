@@ -13,14 +13,18 @@ import {
   rendersWhenScripted,
   startResearchJob,
   startScriptJob,
+  syncModeOf,
 } from "@/lib/reviewVideo/jobs";
 import { publicUrl, scriptHash } from "@/lib/reviewVideo/outputs";
 import {
   DEFAULT_VOICE,
   TTS_USD_PER_MINUTE,
+  isSyncMode,
   isTtsVoice,
+  mediaPlanJson,
   normalizeScript,
   parseKeywords,
+  parseMediaPlan,
   type ResearchResult,
   type VideoScript,
 } from "@/lib/reviewVideo/types";
@@ -102,6 +106,8 @@ export async function GET(req: NextRequest, { params }: Params) {
         })),
         keywords: parseKeywords(row.keywords),
         comparison_seconds: comparisonSecondsOf(row),
+        // How the voice and set seconds are kept in step (saved with the uploads, migration 010).
+        sync_mode: syncModeOf(row),
         failed_step: row.failed_step,
         error_message: row.error_message,
         usage: {
@@ -167,7 +173,7 @@ export async function GET(req: NextRequest, { params }: Params) {
  *   { action: "save_script", script }                      saves edits (script_ready, done or failed render)
  *   { action: "regenerate_script", instructions?: string } -> scripting
  *   { action: "redo_research" }                            -> researching (clears the script)
- *   { action: "render", voice, subtitles }                 -> render_queued (starts the video worker if needed)
+ *   { action: "render", voice, subtitles, sync? }          -> render_queued (starts the video worker if needed)
  *   { action: "cancel_render" }                            render_queued/rendering -> back to the script
  */
 export async function PATCH(req: NextRequest, { params }: Params) {
@@ -303,12 +309,28 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         const voice = isTtsVoice(body.voice) ? body.voice : DEFAULT_VOICE;
         const subtitles = body.subtitles === false ? 0 : 1;
         const hasSubtitleSetting = "subtitles" in row;
+        // The sync mode is kept with the uploads (media_json, migration 010); rewritten only when it changes.
+        let mediaJson: string | null | undefined;
+        if ("media_json" in row && isSyncMode(body.sync) && body.sync !== syncModeOf(row)) {
+          const plan = parseMediaPlan(parseJson<unknown>(row.media_json));
+          mediaJson = mediaPlanJson({ ...plan, syncMode: body.sync });
+        }
+        const sets = ["status = 'render_queued'", "voice = ?"];
+        const values: unknown[] = [voice];
+        if (hasSubtitleSetting) {
+          sets.push("subtitles = ?");
+          values.push(subtitles);
+        }
+        if (mediaJson !== undefined) {
+          sets.push("media_json = ?");
+          values.push(mediaJson);
+        }
         const [result]: any = await db.execute(
           `UPDATE review_videos
-           SET status = 'render_queued', voice = ?, ${hasSubtitleSetting ? "subtitles = ?," : ""}
+           SET ${sets.join(", ")},
                render_progress = 'Starting the video worker', failed_step = NULL, error_message = NULL
            WHERE id = ? AND ${EDITABLE_SQL}`,
-          hasSubtitleSetting ? [voice, subtitles, videoId] : [voice, videoId]
+          [...values, videoId]
         );
         if (result.affectedRows !== 1) return conflict("This video changed. Reload the page.");
         await ensureVideoWorker();

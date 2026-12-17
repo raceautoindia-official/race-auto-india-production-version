@@ -10,6 +10,7 @@ import { toast } from "react-toastify";
 import { formatDate } from "@/components/Time";
 import {
   CARD_SECONDS,
+  DEFAULT_SYNC_MODE,
   DEFAULT_VOICE,
   LENGTH_PRESETS,
   MEDIA_KIND_LABELS,
@@ -17,25 +18,33 @@ import {
   MEDIA_SCENE_TYPES,
   SCENE_TYPES,
   SCENE_TYPE_LABELS,
+  SYNC_MODES,
+  SYNC_MODE_HELP,
+  SYNC_MODE_LABELS,
   TTS_USD_PER_MINUTE,
   TTS_VOICES,
   TYPICAL_MINUTES,
+  VOICE_GENDERS,
   WORDS_PER_MINUTE,
   clampCardSeconds,
   clampSeconds,
   countWords,
   fixedSceneSeconds,
   isLengthPreset,
+  isSyncMode,
   isTtsVoice,
   mediaWordLimit,
+  voiceLabel,
   type ArticleImage,
   type ComparisonTable,
   type MediaItem,
   type ResearchResult,
   type ScriptScene,
   type SceneType,
+  type SyncMode,
   type TtsVoice,
   type VideoScript,
+  type VoiceGender,
 } from "@/lib/reviewVideo/types";
 import { StatusBadge } from "./StatusBadge";
 
@@ -52,6 +61,8 @@ type VideoData = {
     media_available?: boolean;
     media?: (MediaItem & { url: string | null; thumb_url: string | null })[];
     keywords?: string[];
+    /** How the voice and the set seconds of scenes are kept in step. */
+    sync_mode?: SyncMode;
     failed_step: string | null;
     error_message: string | null;
     cost_usd: number;
@@ -145,9 +156,11 @@ function canEditScript(video: VideoData["video"]) {
   );
 }
 
-function voiceLabel(voice: string) {
-  return voice.charAt(0).toUpperCase() + voice.slice(1);
-}
+const VOICE_GROUPS: { gender: VoiceGender; label: string }[] = [
+  { gender: "male", label: "Male" },
+  { gender: "female", label: "Female" },
+  { gender: "neutral", label: "Neutral" },
+];
 
 function secondsFor(words: number) {
   return Math.round((words / WORDS_PER_MINUTE) * 60);
@@ -171,6 +184,7 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
   const [voice, setVoice] = useState<TtsVoice>(DEFAULT_VOICE);
   const [showRender, setShowRender] = useState(false);
   const [subtitles, setSubtitles] = useState(true);
+  const [sync, setSync] = useState<SyncMode>(DEFAULT_SYNC_MODE);
   // Voice preview: which scene is loading or playing.
   const [preview, setPreview] = useState<{ index: number; loading: boolean } | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -193,6 +207,7 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
         voiceLoaded.current = true;
         if (isTtsVoice(next.video.voice)) setVoice(next.video.voice);
         setSubtitles(next.video.subtitles !== false);
+        if (isSyncMode(next.video.sync_mode)) setSync(next.video.sync_mode);
       }
       if (canEditScript(next.video) && next.video.script && (statusChanged || !dirtyRef.current)) {
         setDraft(structuredClone(next.video.script));
@@ -306,7 +321,7 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
       if (!saved) return;
     }
     stopPreview();
-    const ok = await act({ action: "render", voice, subtitles }, "Video queued for rendering");
+    const ok = await act({ action: "render", voice, subtitles, sync }, "Video queued for rendering");
     if (ok) setShowRender(false);
   };
 
@@ -324,17 +339,22 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
   const uploads = data?.video.media || [];
   const uploadById = useMemo(() => new Map(uploads.map((m) => [m.id, m])), [uploads]);
   // Scenes with the editor's photos or clips (or a card given seconds) last their set
-  // seconds; the rest follow the narration.
+  // seconds; the rest follow the narration. With "Voice decides", so do set scenes with narration.
   const totalSeconds = useMemo(
     () =>
       draft
         ? draft.scenes.reduce(
-            (sum, s) => sum + (fixedSceneSeconds(s) ?? secondsFor(countWords(s.narration))),
+            (sum, s) =>
+              sum +
+              ((sync === "voice" && s.narration.trim() ? null : fixedSceneSeconds(s)) ??
+                secondsFor(countWords(s.narration))),
             0
           )
         : 0,
-    [draft]
+    [draft, sync]
   );
+  // The sync setting only matters for scenes with set seconds.
+  const hasSetSeconds = !!draft?.scenes.some((s) => fixedSceneSeconds(s) !== null);
 
   // --- script editing helpers ---
   const update = (fn: (script: VideoScript) => void) => {
@@ -778,7 +798,9 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             const upload = scene.media ? uploadById.get(scene.media) : undefined;
             const canShowUpload = MEDIA_SCENE_TYPES.includes(scene.type);
             const fixed = fixedSceneSeconds(scene);
-            const wordLimit = fixed ? mediaWordLimit(fixed) : null;
+            // "Voice decides": a scene with narration lasts as long as its voice.
+            const followsVoice = sync === "voice" && fixed !== null && !!scene.narration.trim();
+            const wordLimit = fixed && !followsVoice ? mediaWordLimit(fixed) : null;
             return (
               <Card key={index} className="mb-3">
                 <Card.Header className="d-flex flex-wrap align-items-center gap-2">
@@ -800,9 +822,11 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                     ))}
                   </Form.Select>
                   <span className={`small ${wordLimit !== null && words > wordLimit ? "text-danger" : "text-muted"}`}>
-                    {fixed
-                      ? `${words} of ${wordLimit} words · ${fixed} sec (set)`
-                      : `${words} words · ~${secondsFor(words)} sec`}
+                    {followsVoice
+                      ? `${words} words · ~${secondsFor(words)} sec (follows the voice; set ${fixed} sec)`
+                      : fixed
+                        ? `${words} of ${wordLimit} words · ${fixed} sec (set)`
+                        : `${words} words · ~${secondsFor(words)} sec`}
                   </span>
                   <Button
                     size="sm"
@@ -957,8 +981,10 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
                         />
                         {wordLimit !== null && words > wordLimit && (
                           <Form.Text className="text-danger">
-                            Longer than fits in {scene.seconds} seconds (about {wordLimit} words). The voice is
-                            read a little faster to fit; if it still doesn&apos;t fit, the scene runs longer.
+                            Longer than fits in {scene.seconds} seconds (about {wordLimit} words).{" "}
+                            {sync === "exact"
+                              ? "When rendering, Claude shortens it to fit and the shorter line is saved here."
+                              : "The voice is read a little faster to fit; if it still doesn't fit, the scene runs longer."}
                           </Form.Text>
                         )}
                       </Form.Group>
@@ -1097,19 +1123,49 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
               <Form.Select
                 id="voice"
                 size="sm"
-                style={{ width: 120 }}
+                style={{ width: 170 }}
                 value={voice}
                 onChange={(e) => {
                   stopPreview();
                   setVoice(e.target.value as TtsVoice);
                 }}
               >
-                {TTS_VOICES.map((v) => (
-                  <option key={v} value={v}>
-                    {voiceLabel(v)}
-                  </option>
+                {VOICE_GROUPS.map((group) => (
+                  <optgroup key={group.gender} label={group.label}>
+                    {TTS_VOICES.filter((v) => VOICE_GENDERS[v] === group.gender).map((v) => (
+                      <option key={v} value={v}>
+                        {voiceLabel(v)}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </Form.Select>
+              {(hasSetSeconds || sync !== DEFAULT_SYNC_MODE) && (
+                <>
+                  <Form.Label htmlFor="sync" className="small mb-0">
+                    Sync
+                  </Form.Label>
+                  <Form.Select
+                    id="sync"
+                    size="sm"
+                    style={{ width: 200 }}
+                    value={sync}
+                    disabled={!video.media_available}
+                    title={
+                      video.media_available
+                        ? SYNC_MODE_HELP[sync]
+                        : "Run db/migrations/010_review_video_media.sql to choose how the voice and set seconds are kept in step"
+                    }
+                    onChange={(e) => setSync(e.target.value as SyncMode)}
+                  >
+                    {SYNC_MODES.map((mode) => (
+                      <option key={mode} value={mode}>
+                        {SYNC_MODE_LABELS[mode]}
+                      </option>
+                    ))}
+                  </Form.Select>
+                </>
+              )}
               <Button
                 variant="success"
                 disabled={acting || !video.render_available}
@@ -1162,6 +1218,11 @@ export default function ReviewVideoEditor({ videoId }: { videoId: string }) {
             <li>16:9 (1920×1080) for YouTube and the website</li>
             <li>9:16 (1080×1920) for Shorts and Reels</li>
           </ul>
+          {hasSetSeconds && (
+            <p className="mb-2 small">
+              Sync: <strong>{SYNC_MODE_LABELS[sync]}</strong>. {SYNC_MODE_HELP[sync]}
+            </p>
+          )}
           <Form.Check
             type="checkbox"
             id="render-subtitles"

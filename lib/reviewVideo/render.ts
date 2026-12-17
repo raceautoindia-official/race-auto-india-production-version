@@ -16,20 +16,26 @@ import {
   type SubtitleImage,
   type VideoFormat,
 } from "./frames";
+import { usageFromError, type UsageTotals } from "./claude";
 import { downloadImage } from "./images";
 import { downloadMediaObject, hdrToSdr, probeVideo, readMediaObject } from "./media";
 import { scriptHash } from "./outputs";
+import { shortenNarration, type LineToShorten } from "./script";
 import { buildCaptions, toSrt, type Caption } from "./subtitles";
 import { PCM_BYTES_PER_SAMPLE, PCM_SAMPLE_RATE, pcmSeconds, speakPcm, transcribeWords, type TimedWord } from "./tts";
 import {
+  DEFAULT_SYNC_MODE,
   DEFAULT_VOICE,
+  countWords,
   fixedSceneSeconds,
   isTtsVoice,
+  mediaWordLimit,
   normalizeScript,
   parseMediaPlan,
   type ArticleImage,
   type MediaItem,
   type ScriptScene,
+  type SyncMode,
   type TtsVoice,
   type VideoScript,
 } from "./types";
@@ -84,7 +90,7 @@ export type RenderJob = {
   voice: string | null;
   /** Burn subtitles into the videos (1/0). Null when the column doesn't exist yet: defaults to on. */
   subtitles?: number | boolean | null;
-  /** The editor's uploads (JSON). Missing before migration 010. */
+  /** The editor's uploads and the sync mode (JSON). Missing before migration 010. */
   media_json?: string | null;
 };
 
@@ -93,6 +99,10 @@ export type RenderContext = {
   progress: (message: string) => Promise<void>;
   /** Seconds of speech generated so far; counted even if the render later fails. */
   voiceSeconds: number;
+  /** Claude tokens used (shortening lines for "Exact seconds"); counted even if the render later fails. */
+  usage?: UsageTotals;
+  /** Saves the script when the render changed it (lines shortened for "Exact seconds"), before the voice is recorded. */
+  saveScript?: (json: string) => Promise<void>;
 };
 
 export type RenderResult = {
@@ -233,7 +243,8 @@ async function voiceScene(
   limits: { speech: Limiter; timing: Limiter },
   ctx: RenderContext,
   signal: AbortSignal,
-  dir: string
+  dir: string,
+  syncMode: SyncMode = DEFAULT_SYNC_MODE
 ): Promise<VoicedScene> {
   let speech = await limits.speech(() => {
     signal.throwIfAborted();
@@ -242,11 +253,13 @@ async function voiceScene(
   ctx.voiceSeconds += pcmSeconds(speech);
 
   // A scene with the editor's photo or clip lasts a set time. Narration a little
-  // too long for it is read slightly faster (up to 1.25x) to fit.
-  const fixed = fixedSeconds(scene);
+  // too long for it is read slightly faster (up to 1.25x, or 1.5x for "Exact
+  // seconds") to fit. With "Voice decides", a scene with a voice follows it instead.
+  const fixed = syncMode === "voice" && speech.length ? null : fixedSeconds(scene);
   if (fixed && speech.length) {
     const room = fixed - leadFor(index) - MEDIA_TAIL;
-    const factor = room > 0 ? Math.min(MAX_SPEED_UP, pcmSeconds(speech) / room) : 1;
+    const limit = syncMode === "exact" ? EXACT_MAX_SPEED_UP : MAX_SPEED_UP;
+    const factor = room > 0 ? Math.min(limit, pcmSeconds(speech) / room) : 1;
     if (factor > 1.01) speech = await speedUp(speech, factor, path.join(dir, `speech-${index}`), signal);
   }
 
@@ -265,6 +278,11 @@ async function voiceScene(
 
   // The voice starts after the scene's lead-in pause.
   const timing = sceneTiming(speech, index, count, fixed);
+  if (fixed && timing.frames > Math.round(fixed * FPS)) {
+    console.warn(
+      `Scene ${index + 1}: the voiceover doesn't fit its ${fixed} seconds even read faster, so the scene lasts ${(timing.frames / FPS).toFixed(1)} seconds.`
+    );
+  }
   const clipEnd = timing.frames / FPS - 0.05;
   const captions = buildCaptions(scene.narration, pcmSeconds(speech), heard).map((c) => ({
     text: c.text,
@@ -279,6 +297,8 @@ const leadFor = (index: number) => (index === 0 ? 0.7 : 0.35);
 /** Pause after the voice in a fixed-length (media) scene. */
 const MEDIA_TAIL = 0.3;
 const MAX_SPEED_UP = 1.25;
+/** "Exact seconds": lines are shortened first, then read up to this much faster. */
+const EXACT_MAX_SPEED_UP = 1.5;
 
 /** The set length of a scene showing the editor's upload (or a card given seconds), or null for a normal scene. */
 function fixedSeconds(scene: ScriptScene): number | null {
@@ -489,7 +509,8 @@ export async function makeVideos(
   burnSubtitles: boolean,
   ctx: RenderContext,
   dir: string,
-  media: LoadedMedia = noMedia()
+  media: LoadedMedia = noMedia(),
+  syncMode: SyncMode = DEFAULT_SYNC_MODE
 ): Promise<VideoFiles> {
   const scenes = script.scenes;
   const count = scenes.length;
@@ -517,7 +538,9 @@ export async function makeVideos(
   await ctx.progress(progress());
 
   // Every promise below is awaited further down, so none can reject unhandled.
-  const voiced = scenes.map((scene, i) => guard(voiceScene(scene, i, count, voice, limits, ctx, signal, dir)));
+  const voiced = scenes.map((scene, i) =>
+    guard(voiceScene(scene, i, count, voice, limits, ctx, signal, dir, syncMode))
+  );
 
   // Both clips of a scene, started as soon as its voice is ready.
   const clips = scenes.map((scene, i) =>
@@ -691,16 +714,64 @@ export async function deleteOutputs(keys: (string | null | undefined)[]) {
 
 // ---------------------------------------------------------------------------
 
+/** Scenes with set seconds whose narration has more words than fit in them. */
+function linesTooLong(script: VideoScript): LineToShorten[] {
+  return script.scenes.flatMap((scene, index) => {
+    const seconds = fixedSceneSeconds(scene);
+    if (!seconds || !scene.narration.trim()) return [];
+    const maxWords = mediaWordLimit(seconds);
+    return countWords(scene.narration) > maxWords ? [{ index, seconds, maxWords }] : [];
+  });
+}
+
+function addTokens(ctx: RenderContext, usage: UsageTotals) {
+  if (!ctx.usage) return;
+  ctx.usage.input += usage.input;
+  ctx.usage.output += usage.output;
+  ctx.usage.searches += usage.searches;
+}
+
+/**
+ * "Exact seconds": has Claude shorten the lines too long for their scene.
+ * Null when nothing changed. If Claude can't be reached, the lines stay as they
+ * are and are read faster (up to 1.5x) instead.
+ */
+async function shortenForExactSeconds(script: VideoScript, ctx: RenderContext): Promise<VideoScript | null> {
+  const targets = linesTooLong(script);
+  if (!targets.length) return null;
+  await ctx.progress(
+    `Shortening ${targets.length} voiceover line${targets.length === 1 ? "" : "s"} to fit ${targets.length === 1 ? "its" : "their"} seconds`
+  );
+  try {
+    const { lines, usage } = await shortenNarration(script, targets, ctx.signal);
+    addTokens(ctx, usage);
+    if (!lines.size) return null;
+    return {
+      ...script,
+      scenes: script.scenes.map((scene, i) => (lines.has(i) ? { ...scene, narration: lines.get(i)! } : scene)),
+    };
+  } catch (err) {
+    const used = usageFromError(err);
+    if (used) addTokens(ctx, used);
+    if (ctx.signal.aborted) throw err;
+    console.warn(`Lines not shortened, so they are read faster instead: ${(err as Error).message}`);
+    return null;
+  }
+}
+
 /** Renders a queued review video and uploads the results to S3. */
 export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Promise<RenderResult> {
   if (!job.script_json) throw new Error("This video has no script.");
-  const hash = scriptHash(job.script_json)!;
+  let hash = scriptHash(job.script_json)!;
   const article = await loadArticleForVideo(Number(job.post_id));
   if (!article) throw new Error("The article for this video no longer exists.");
 
   let media: MediaItem[] = [];
+  let syncMode: SyncMode = DEFAULT_SYNC_MODE;
   try {
-    media = parseMediaPlan(job.media_json ? JSON.parse(job.media_json) : []).items;
+    const plan = parseMediaPlan(job.media_json ? JSON.parse(job.media_json) : []);
+    media = plan.items;
+    syncMode = plan.syncMode;
   } catch {
     // Unreadable upload list: the scenes that used uploads get a plain background.
   }
@@ -715,6 +786,17 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
   }
   const voice = isTtsVoice(job.voice) ? job.voice : DEFAULT_VOICE;
 
+  if (syncMode === "exact") {
+    const shortened = await shortenForExactSeconds(script, ctx);
+    if (shortened) {
+      script = shortened;
+      const json = JSON.stringify(script);
+      hash = scriptHash(json)!;
+      // Saved now, so the editor sees the shorter lines and a retry doesn't shorten again.
+      await ctx.saveScript?.(json);
+    }
+  }
+
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `review-video-${job.id}-`));
   try {
     await ctx.progress("Downloading photos");
@@ -725,7 +807,7 @@ export async function renderReviewVideo(job: RenderJob, ctx: RenderContext): Pro
     ctx.signal.throwIfAborted();
 
     const burnSubtitles = job.subtitles == null ? true : Boolean(Number(job.subtitles));
-    const files = await makeVideos(script, photos, voice, burnSubtitles, ctx, dir, uploads);
+    const files = await makeVideos(script, photos, voice, burnSubtitles, ctx, dir, uploads, syncMode);
 
     await ctx.progress("Uploading the videos");
     const now = new Date();
