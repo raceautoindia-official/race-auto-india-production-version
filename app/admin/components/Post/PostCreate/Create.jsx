@@ -20,7 +20,11 @@ import { Editor } from "@tinymce/tinymce-react";
 import Link from "next/link";
 import { jwtDecode } from "jwt-decode";
 
-export default function AdminPost({ token }) {
+// Opened from Review Videos ("New review article"): Review starts ticked and
+// Back / Publish return to the Review Videos page.
+const REVIEW_VIDEOS_PAGE = "/admin/ai-powered/review-videos";
+
+export default function AdminPost({ token, fromReviews = false }) {
   const decoded = jwtDecode(token);
   const [title, setTitle] = useState("");
   const router = useRouter()
@@ -38,7 +42,7 @@ export default function AdminPost({ token }) {
   const [isFeatured, setIsFeatured] = useState(0);
   const [isRecommended, setIsRecommended] = useState(0);
   const [isBreaking, setIsBreaking] = useState(0);
-  const [isReview, setIsReview] = useState(0);
+  const [isReview, setIsReview] = useState(fromReviews ? 1 : 0);
   const [isScheduled, setisScheduled] = useState(false);
   const [image_default, setImage_default] = useState([]);
   const [mainCategory_array, setMainCategory_array] = useState([]);
@@ -339,7 +343,11 @@ export default function AdminPost({ token }) {
         closeOnClick: true,
       });
       setTimeout(() => {
-        router.push(`/post/${slug.trim().replace(/\s+/g, " ").toLowerCase().split(" ").join("-")}`)
+        router.push(
+          fromReviews
+            ? REVIEW_VIDEOS_PAGE
+            : `/post/${slug.trim().replace(/\s+/g, " ").toLowerCase().split(" ").join("-")}`
+        )
       }, 2000);
 
     } catch (err) {
@@ -369,13 +377,21 @@ export default function AdminPost({ token }) {
 
   return (
     <Container className="my-5">
-      <Link href='/admin/article'> <button
+      <Link href={fromReviews ? REVIEW_VIDEOS_PAGE : '/admin/article'}> <button
         className="btn btn-secondary mb-3"
       >
-        Back
+        {fromReviews ? "Back to Review Videos" : "Back"}
       </button></Link>
       <Card className="p-4 shadow-lg form-card">
-        <h1 className="text-center mb-4">Create New Post</h1>
+        <h1 className={`text-center ${fromReviews ? "mb-2" : "mb-4"}`}>
+          {fromReviews ? "Create New Review Article" : "Create New Post"}
+        </h1>
+        {fromReviews && (
+          <p className="text-center text-muted mb-4">
+            Review is already ticked. After you publish (or save to draft) you go back to
+            Review Videos, where this article is at the top, ready for Create video.
+          </p>
+        )}
         <Form onSubmit={handleSubmit}>
           <Row>
             <Col md={8}>

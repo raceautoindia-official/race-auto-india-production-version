@@ -61,13 +61,19 @@ export default function ReviewVideoList() {
 
   return (
     <div className="my-3">
-      <h4>Review Videos</h4>
+      <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+        <h4 className="mb-0">Review Videos</h4>
+        <Link href="/admin/article/create?review=1" className="btn btn-primary">
+          + New review article
+        </Link>
+      </div>
       <p className="text-muted">
         Articles marked as reviews. Click Create video, add your own photos, videos and keywords
         if you have them, and the finished videos are made for you: Claude researches anything
         missing (rivals included) and writes the script, then the 16:9 and 9:16 MP4s are
-        rendered. You can edit the script and render again afterwards. Mark
-        articles as reviews with the Review tick box on the article form, or from{" "}
+        rendered. You can edit the script and render again afterwards. To write a new review,
+        click New review article: you come back here once it is saved. Mark existing articles
+        as reviews with the Review tick box on the article form, or from{" "}
         <Link href="/admin/article/reviews">Articles › Find Reviews</Link>.
       </p>
 
